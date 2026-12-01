@@ -26,6 +26,7 @@ below as tests rather than prose, because both will look like oversights later.
 The catalog is an operator-verified point-in-time snapshot, not a provider
 capability certification.
 """
+from datetime import date
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,19 @@ import copilot_pricing
 import key_policy
 import main
 
+
+
+def expired_promotion_without_successor(model):
+    """GitHub publishes promotional rates with an end date and does not always
+    publish what follows (2026-12-01: Gemini 4 Argon's footnote ends the promo
+    with no «Starting …» price). Pricing it as unknown is the honest answer —
+    the dashboard keeps unknown costs unknown — so the catalog check must not
+    demand a number nobody published. The model must still have been priceable
+    on its last promotional day, so a typo or a dropped table entry still fails.
+    """
+    end = copilot_pricing.PROMOTION_END.get(model)
+    return (end is not None and date.today() > end
+            and copilot_pricing.get_pricing(model, at=end) is not None)
 
 class _FakeLoadBalancer:
     def __init__(self, endpoints):
@@ -261,6 +275,8 @@ class CatalogPricingTests(unittest.TestCase):
     def test_every_catalog_model_is_priceable_by_some_table(self):
         for model in (*main.OPENAI_COMPAT_DEFAULT_MODELS, *main.DATABRICKS_CLAUDE_MODELS):
             with self.subTest(model=model):
+                if not main.get_model_pricing(model) and expired_promotion_without_successor(model):
+                    continue
                 self.assertTrue(
                     main.get_model_pricing(model) or copilot_pricing.get_pricing(model),
                     f'{model}: neither MODEL_PRICING nor copilot_pricing can price it')
