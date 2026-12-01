@@ -13,6 +13,21 @@ from .snapshot import protected_spec,matches,verify_pod_image
 def escape(value):return value.replace('~','~0').replace('/','~1')
 
 
+
+# The app's ingress api_types every drain decision must be able to see. The set
+# may grow (2aace34 added `decision`); it must never shrink or go asymmetric.
+CORE_DRAIN_API_TYPES=frozenset(('messages','responses','chat'))
+
+
+def drain_series(metrics):
+    """(active, started) per api_type, or None when the evidence is incomplete."""
+    def by_api(prefix):
+        return {k[len(prefix):-1]:v for k,v in metrics.items() if k.startswith(prefix) and k.endswith('}')}
+    active,started=by_api('lb_requests_active{'),by_api('lb_requests_started_total{')
+    if set(active)!=set(started) or not {f'api_type="{a}"' for a in CORE_DRAIN_API_TYPES}<=set(active):return None
+    return list(active.values()),list(started.values())
+
+
 class Backend:
     def __init__(self,api,record_store,plan,snapshot,leases,*,controller_namespace,controller_selector='app=lb-release-controller',lab=False):
         self.api,self.store,self.plan,self.snapshot,self.leases=api,record_store,plan,snapshot,leases
@@ -186,9 +201,8 @@ print(json.dumps({'accepting_status':status,'accepting':json.loads(body),'metric
                 self._control(old,'pause')  # Fence commands from the previous execution epoch.
             required=('lb_admission_active','lb_admission_queued','lb_usage_pending_events','lb_usage_inflight_batch','lb_usage_backend_ready')
             if not all(k in metrics for k in required):raise UnsafeState('missing_drain_metrics')
-            active=[v for k,v in metrics.items() if k.startswith('lb_requests_active{')]
-            started=[v for k,v in metrics.items() if k.startswith('lb_requests_started_total{')]
-            quiet=(len(active)==3 and len(started)==3 and sum(active)==0 and metrics['lb_admission_active']==0
+            series=drain_series(metrics);active,started=series or ([],[])
+            quiet=(series is not None and sum(active)==0 and metrics['lb_admission_active']==0
                    and metrics['lb_admission_queued']==0 and metrics['lb_usage_pending_events']==0
                    and metrics['lb_usage_inflight_batch']==0 and metrics['lb_usage_backend_ready']==1)
             if not quiet or self.last_started!=sum(started):self.quiet_since=None
@@ -394,7 +408,7 @@ print(json.dumps({'accepting_status':status,'accepting':json.loads(body),'metric
             if diagnostics['accepting_status']!=200 or diagnostics['metrics'].get('lb_usage_backend_ready')!=1:
                 raise RuntimeError('old_backend_not_healthy')
             required=('lb_admission_active','lb_admission_queued','lb_usage_pending_events','lb_usage_inflight_batch')
-            if not all(k in diagnostics['metrics'] for k in required) or sum(k.startswith('lb_requests_active{') for k in diagnostics['metrics'])!=3 or sum(k.startswith('lb_requests_started_total{') for k in diagnostics['metrics'])!=3:
+            if not all(k in diagnostics['metrics'] for k in required) or drain_series(diagnostics['metrics']) is None:
                 raise UnsafeState('incomplete_drain_observability')
             self._public_health()
             discovered=[s['metadata']['name'] for s in self.api.list('service',self.namespace) if matches(s['spec'].get('selector'),old['metadata']['labels'])]
