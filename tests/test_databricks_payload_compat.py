@@ -1,3 +1,4 @@
+from datetime import date
 import asyncio
 import importlib
 import unittest
@@ -5,6 +6,19 @@ import unittest
 import copilot_pricing
 import main
 
+
+
+def expired_promotion_without_successor(model):
+    """GitHub publishes promotional rates with an end date and does not always
+    publish what follows (2026-12-01: Gemini 4 Argon's footnote ends the promo
+    with no «Starting …» price). Pricing it as unknown is the honest answer —
+    the dashboard keeps unknown costs unknown — so the catalog check must not
+    demand a number nobody published. The model must still have been priceable
+    on its last promotional day, so a typo or a dropped table entry still fails.
+    """
+    end = copilot_pricing.PROMOTION_END.get(model)
+    return (end is not None and date.today() > end
+            and copilot_pricing.get_pricing(model, at=end) is not None)
 
 class DatabricksPayloadCompatTests(unittest.TestCase):
     def test_promotes_system_role_messages_to_top_level_system(self):
@@ -146,6 +160,8 @@ class DatabricksPayloadCompatTests(unittest.TestCase):
         只在它返 None 时才回落 MODEL_PRICING。所以两张表任一覆盖即可。
         """
         for m in main.OPENAI_COMPAT_DEFAULT_MODEL_IDS:
+            if not main.get_model_pricing(m) and expired_promotion_without_successor(m):
+                continue
             self.assertTrue(main.get_model_pricing(m) or copilot_pricing.get_pricing(m),
                             msg=f"{m}: neither MODEL_PRICING nor copilot_pricing can price it")
 
