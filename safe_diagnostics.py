@@ -47,6 +47,8 @@ NUMBERS.update(('event_monotonic', 'preference_window_remaining', 'contributing_
 # How close a pooled h2 connection is to the server's undocumented stream
 # ceiling, and how many connections a retirement actually took out.
 NUMBERS.update(('h2_stream_id_watermark', 'retired_connections'))
+# Streams still open when a graceful GOAWAY began draining the connection.
+NUMBERS.add('in_flight_streams')
 BOOLEANS = set('retry retry_allowed retryable retry_after_present downstream_headers_sent downstream_content_started '
                'downstream_body_completed draining_at_finish saw_completion terminal_seen terminal_valid has_image '
                'sent_any_chunk account_neutral repeat_payload_failure read_timeout probe_ok httpx_pool_observed_full upstream_headers_received '

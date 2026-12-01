@@ -499,6 +499,24 @@ the client still sees a failure; the endpoint simply is not unhealthy. It is not
 replay-safe — a clean connection close says nothing about whether this stream
 was already processed. `GOAWAY` with any real error code still counts.
 
+Since 2026-12-01 a `NO_ERROR` GOAWAY usually no longer loses the stream at all.
+h2 4.4.1 closed the whole connection state machine on any GOAWAY and httpcore
+1.0.9 then raised on every in-flight stream, so the first half of the §6.8
+two-step shutdown (`last_stream_id = 2^31-1`, «everything open will still be
+processed») aborted a 1 MB Codex request 0.26s after send. `h2_graceful_drain.py`
+patches both libraries for client connections and `NO_ERROR` only: the
+connection stops taking new streams, streams ≤ `last_stream_id` keep sending
+their body and reading their response, streams above it get httpcore's own
+`ConnectionNotAvailable` re-route (provably unprocessed), and the connection
+closes once drained. A socket that dies mid-drain still surfaces as the typed
+GOAWAY, so the two rules above (out of the circuit, not replay-safe) are
+unchanged. The no-replay invariant is untouched: nothing here re-sends a stream
+the server may have processed. Private internals are pinned by source
+fingerprint in `tests/test_h2_graceful_goaway.py`; counters are
+`h2_graceful_goaway_total` / `h2_drained_streams_total` /
+`h2_rerouted_streams_total` / `h2_drain_interrupted_total` in `/metrics`, and
+each drain logs `kind: h2_graceful_goaway`.
+
 Do not suppress unknown EOF failures or blacklist prompts.
 VS Code/Mac/provider equivalence and production acceptance remain unverified.
 

@@ -44,6 +44,10 @@ from response_semantics import assess_json, reported_usage, failure_reason, enri
 from request_telemetry import note_reason
 from cleanup_observability import CLEANUP
 from responses_item_identity import ResponsesItemIdentity, IdentityNormalizationError
+# Before any client exists: every h2 connection must drain on a graceful GOAWAY
+# instead of aborting accepted streams (RFC 7540 §6.8, 2026-12-01 incident).
+import h2_graceful_drain
+h2_graceful_drain.install()
 """
 Databricks Claude Load Balancer Proxy for Claude Code
 使用 Databricks 原生 Anthropic 端点 (/anthropic/v1/messages)
@@ -10170,6 +10174,19 @@ async def metrics(schema: str = 'lb-metrics-v2'):
              "server's refusal ceiling below 683. Drops when a connection is retired.",
              "gauge",
              [] if h2_watermark is None else [f"copilot_h2_stream_id_watermark {h2_watermark}"])
+        drain = h2_graceful_drain.stats()
+        emit("h2_graceful_goaway_total",
+             "NO_ERROR GOAWAYs received; the connection drained instead of aborting in-flight streams",
+             "counter", [f"h2_graceful_goaway_total {drain['graceful_goaway_total']}"])
+        emit("h2_drained_streams_total",
+             "Streams at or below last_stream_id that finished after a graceful GOAWAY",
+             "counter", [f"h2_drained_streams_total {drain['drained_streams_total']}"])
+        emit("h2_rerouted_streams_total",
+             "Streams above last_stream_id handed back to the pool (provably unprocessed, RFC 7540 §6.8)",
+             "counter", [f"h2_rerouted_streams_total {drain['rerouted_streams_total']}"])
+        emit("h2_drain_interrupted_total",
+             "Drains where the socket failed before in-flight streams finished",
+             "counter", [f"h2_drain_interrupted_total {drain['drain_interrupted_total']}"])
         # HTTP/2 三态状态：requested / enabled / negotiated
         emit("copilot_http2_requested",
              "1 if COPILOT_HTTP2=true was set at startup",
