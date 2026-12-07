@@ -4,7 +4,7 @@ Author: Zeno Ren
 
 ## 当前运行版本
 
-最近一次已记录的 AKS 发布：**2026-12-01，应用源码 `7a9572a`**：Copilot HTTP/2 优雅 GOAWAY 时排空在途流而不是中断；发布协调器同步更新到 `9259cce`。见 [本次回执](reviews/2026-12-01-h2-graceful-goaway/REPORT.md)。
+最近一次已记录的 AKS 发布：**2026-12-07，应用源码 `95129df`**：`/models` 为带 `client_version` 的 Codex 客户端填充模型目录；发布协调器同步更新到 `95129df`。见 [本次回执](reviews/2026-12-07-codex-model-catalog/REPORT.md)。
 
 上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
