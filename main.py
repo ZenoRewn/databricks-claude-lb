@@ -47,6 +47,7 @@ from responses_item_identity import ResponsesItemIdentity, IdentityNormalization
 # Before any client exists: every h2 connection must drain on a graceful GOAWAY
 # instead of aborting accepted streams (RFC 7540 §6.8, 2026-12-01 incident).
 import h2_graceful_drain
+import codex_catalog
 h2_graceful_drain.install()
 """
 Databricks Claude Load Balancer Proxy for Claude Code
@@ -9062,25 +9063,31 @@ def _openai_model_entry(model_id: str, endpoints=None) -> dict:
     return entry
 
 
-def _build_openai_models_payload() -> dict:
+def _build_openai_models_payload(client_version=None) -> dict:
     """Return a model catalog that satisfies both OpenAI-standard and codex-cli.
 
-    - ``data``  —— OpenAI 官方规范字段（Python/JS SDK 都读它）。给出完整 catalog。
-    - ``models`` —— codex-cli 0.145.0 私有必需字段。**必须存在**，否则报
-      "failed to decode models response: missing field `models`"。
-      codex-cli 对每个 entry 要求 slug/display_name/default_reasoning_level/
-      supported_reasoning_levels/shell_type/visibility/... 十几个必填字段（见
-      `codex debug models` 输出）。逐字段填是死胡同（下一个又缺别的），且我们
-      不知道每个模型的真实 reasoning tier —— 与其瞎填不如返空数组：codex-cli
-      拿到 `models: []` 认为"这个 provider 没主动声明 catalog"，回落到
-      config.toml 里 `model = "..."` 或 `-m` 指定的模型，功能不受影响。
+    - ``data``  —— OpenAI 官方规范字段（Python/JS SDK 都读它）。完整 catalog，
+      含 Databricks Claude；形状与早先完全一致。
+    - ``models`` —— Codex 私有字段，必须存在（否则旧版报 "missing field
+      `models`"）。早先固定返 `[]`，依赖 codex-cli 回落到 config.toml 的
+      `model`；Codex App 26.12（CLI 0.174）不再回落，模型选择器显示 0 个模型。
+      现在按 `codex_catalog` 的种子填充，规则三条：
+        1. 只列可路由的 slug（与 ``data`` 同一份 `_collect_model_catalog()`）；
+        2. 只在请求带 `client_version` 时填充 —— Codex 目录请求总带它；不带
+           的调用方保持旧的 `[]`，旧行为一字不改；
+        3. 低于条目 `minimal_client_version` 的客户端拿不到该条目，所以旧客户端
+           最多退化成旧的 `[]`，不会收到它解析不了的条目。
+      Claude 不进 ``models``：种子里没有 Claude 条目（OpenAI 风格入口默认拒
+      `claude-*`，套 GPT 的元数据也是错的），它们仍在 ``data`` 里、仍走
+      `/v1/messages`，不受这里影响。
     """
     catalog = _collect_model_catalog()
     entries = [_openai_model_entry(model_id, catalog[model_id]) for model_id in sorted(catalog)]
+    codex_models = codex_catalog.build(set(catalog), client_version) if client_version else []
     return {
         "object": "list",
         "data": entries,
-        "models": [],
+        "models": codex_models,
     }
 
 
@@ -9661,7 +9668,8 @@ async def openai_models(request: Request, x_api_key: Optional[str] = Header(None
     if not (azure_proxy or copilot_proxy or proxy):
         raise HTTPException(status_code=404, detail={"error": {"message": "No provider (Databricks / Azure / Copilot) configured"}})
     _verify_optional_models_auth(request, x_api_key)
-    return JSONResponse(content=_build_openai_models_payload())
+    return JSONResponse(content=_build_openai_models_payload(
+        client_version=request.query_params.get("client_version")))
 
 
 @app.get("/models/{model_id}")

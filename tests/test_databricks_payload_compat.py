@@ -334,7 +334,8 @@ class OpenAICompatTests(unittest.TestCase):
         for entry in payload["data"]:
             self.assertIn("id", entry)
             self.assertEqual(entry["object"], "model")
-        # models 存在但为空（让 codex-cli 满足字段存在检查，跳过 entry schema 校验）
+        # 不带 client_version（非 Codex 调用方）时 models 仍为旧的空数组；
+        # 带版本时的填充见 tests/test_codex_catalog.py。
         self.assertIn("models", payload)
         self.assertEqual(payload["models"], [])
 
