@@ -40,7 +40,7 @@ node tests/test_copilot_pricing_ui.cjs
 node tests/test_dashboard_ui.cjs
 ```
 
-行为变更新增失败测试后实现；文案与布局采用链接、结构及渲染验证。发布工具与应用分开验收，独立 QA 不以自测代替。AKS 操作遵守 [部署指南](docs/AKS.md) 和 [发布工具](docs/RELEASE_TOOL.md)，不得整份 apply 示例 manifest 覆盖既有环境。
+**每次 AKS 发布后必须补发布回执**（`docs/reviews/<日期>-<主题>/REPORT.md`：结论与镜像 digest、根因、修复、线上验证、未确认项），并同步 `docs/reviews/README.md` 索引与 `docs/AKS.md` 的「最近一次发布」—— 这是发布的一部分，不是可选项。新增 GHCP 模型的标准步骤见 [2026-12-12 回执](docs/reviews/2026-12-12-gpt-6-3-astra/REPORT.md)。行为变更新增失败测试后实现；文案与布局采用链接、结构及渲染验证。发布工具与应用分开验收，独立 QA 不以自测代替。AKS 操作遵守 [部署指南](docs/AKS.md) 和 [发布工具](docs/RELEASE_TOOL.md)，不得整份 apply 示例 manifest 覆盖既有环境。
 
 ## 上游 401 按来源分类
 
