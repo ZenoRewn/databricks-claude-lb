@@ -2,11 +2,13 @@
 
 Author: Zeno Ren
 
-随代码提供的基线核对日期：**2026-11-18**。来源：[GitHub Models and pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing)。官方表按 token 定价，1 AI credit = 0.01 USD。启用 Copilot 时，项目服务默认每 7 天后台获取、验证并更新官方价格。
+随代码提供的基线核对日期：**2026-12-12**。来源：[GitHub Models and pricing](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing)。官方表按 token 定价，1 AI credit = 0.01 USD。启用 Copilot 时，项目服务默认每 7 天后台获取、验证并更新官方价格。
 
 `copilot_pricing.py` 基线收录当日官方表的 **33 个模型、13 行长上下文档位**，摘录位于 `tests/fixtures/copilot-pricing-20261019.html`（10 月 1 日摘录与 9 月 21 日 JSON 快照保留用于回归）。相对 10-01 新增 **Claude Haiku 5.5** 与 **Gemini 4 Argon**，**下架** Claude Opus 4.7、Gemini 3.5/3.6 Flash、Kimi K2.7 Code。
 
 **刷新不是只增不减。** 官方会移除退役模型，而保留一个供应商已停止公布的费率等于自己编价 —— 所以退役模型的已记录用量回到「未知」。这一点由 `tests/test_copilot_pricing.py` 的显式退役清单钉住。
+
+**2026-12-12 整份快照再次被拒：GitHub 去掉了价格表上的 `aria-labelledby`。** 表格改包在 `<div role="region" aria-label="… model pricing">` 里，解析器取不到 provider，报 `Missing or duplicate provider`；生产自 12 月起每周刷新都失败并沿用 11-18 价格（日志 `Copilot price refresh failed (ValueError)`），于是新上的 **GPT-6.3 Astra** 计价为未知、Gemini 4 Argon/Carbon 促销结束后无价。修法：provider 回落到紧邻的 `h2/h3` 锚点 id（与旧属性取值一致，仍要求唯一）。基线同步轮换到 `tests/fixtures/copilot-pricing-20261212.html`（35 个模型、14 行长上下文）：新增 `gpt-6.3-astra`（与 6.2 Astra 同价，含 cache write）、`gemini-4-neon`；Argon/Carbon 改为促销后价 $4/$20；`claude-opus-4.8-fast` 下架回到未知。
 
 **2026-11-18 又一次整份快照被拒，两个原因。** ① Gemini 4 Carbon 的 `until` 脚注追加了一句促销后价格（「Starting December 1, 2026, pricing is …」）；② 新增了一张 GPT Image 2.5 Flare 的图像模型表（`Text input`/`Image output` 等列）。按设计 fail-closed，于是 GPT-6.2 Astra/Sol 等此后上线的模型在生产一直是未知。现在：追加句只在**重述同一边界日**时接受，且**不采用**其中的促销后价格（到期后仍回到未知）；图像表只按那组**确切的列**跳过（网关不服务图像生成），其它陌生列照旧整体拒绝。内置基线同步轮换到 11-18 快照：新增 7 个模型（含 `gpt-6.2-astra`/`gpt-6.2-sol`），`claude-opus-5` 与 `gpt-5.6-terra` 已不在官方页、回到未知。
 

@@ -438,6 +438,9 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     "gpt-6.1-terra":      (RESPONSES_ENTRY_POINT,),
     "gpt-6.2-astra":      (RESPONSES_ENTRY_POINT,),
     "gpt-6.2-sol":        (RESPONSES_ENTRY_POINT,),
+    # 2026-12-12 实测：business seat（zenoren-icloud）/v1/responses completed（含
+    # reasoning effort xhigh），/chat/completions 回 400 unsupported_api_for_model。
+    "gpt-6.3-astra":      (RESPONSES_ENTRY_POINT,),
     "grok-4.6":           (RESPONSES_ENTRY_POINT,),
     "grok-4.7":           (RESPONSES_ENTRY_POINT,),
     "mai-code-1.1-flash": (RESPONSES_ENTRY_POINT,),

@@ -13,15 +13,16 @@ import copilot_pricing as p
 
 HTML = (Path(__file__).parent / 'fixtures/copilot-pricing-20261001.html').read_text()
 LIVE = (Path(__file__).parent / 'fixtures/copilot-pricing-20261118.html').read_text()
+DEC12 = (Path(__file__).parent / 'fixtures/copilot-pricing-20261212.html').read_text()
 PREVIOUS = (Path(__file__).parent / 'fixtures/copilot-pricing-20261019.html').read_text()
 OCT26 = (Path(__file__).parent / 'fixtures/copilot-pricing-20261026.html').read_text()
 # Worker scenarios run on the **current** snapshot: a fetched page older than
 # the bundled baseline is refused by design, so feeding the 2026-10-01 excerpt
 # to a worker would exercise the rejection path, not the schedule.
-PAGE = LIVE
+PAGE = DEC12
 # 跟着 LIVE 快照走。缓存的 fetched_at 早于 CHECKED_ON 会被 load_cache 按
 # provenance 拒绝，所以轮换快照必须一起挪这个基准时间。
-NOW = datetime(2026, 11, 18, 9, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 12, 9, tzinfo=timezone.utc)
 
 
 def async_test(fn):
@@ -40,11 +41,35 @@ def isolate_catalog():
 def test_the_bundled_baseline_is_a_parsed_snapshot_not_a_hand_list():
     # The baseline must stay exactly what the parser reads off the page it was
     # cut from — that is what keeps it from drifting into hand-typed numbers.
-    catalog = p.parse_pricing_html(LIVE, '2026-11-18')
+    catalog = p.parse_pricing_html(DEC12, '2026-12-12')
     assert catalog['models'] == p.MODELS
     assert catalog['long_context'] == p.LONG_CONTEXT
     assert catalog['promotion_end'] == p.PROMOTION_END
-    assert p.CHECKED_ON == '2026-11-18'
+    assert p.CHECKED_ON == '2026-12-12'
+
+
+def test_the_2026_12_12_page_has_no_aria_labelledby_and_still_parses():
+    """2026-12 GitHub moved table labels onto a wrapping region div; every
+    weekly refresh since failed with «Missing or duplicate provider» and kept
+    the 11-18 prices. Provider now falls back to the preceding heading id."""
+    assert '<table aria-labelledby="openai"' not in DEC12
+    catalog = p.parse_pricing_html(DEC12, '2026-12-12')
+    assert catalog['models']['gpt-6.3-astra'] == catalog['models']['gpt-6.2-astra']
+    assert catalog['long_context']['gpt-6.3-astra'] == catalog['long_context']['gpt-6.2-astra']
+
+
+def test_the_2026_12_12_rotation_adds_gpt_6_3_astra_and_gemini_4_neon():
+    """11-18 → 12-12, measured. Gemini 4 Argon/Carbon promotions ended and
+    the page now lists their post-promotion rate; claude-opus-4.8-fast retired."""
+    before = p.parse_pricing_html(LIVE, '2026-11-18')
+    after = p.parse_pricing_html(DEC12, '2026-12-12')
+    assert set(after['models']) - set(before['models']) == {'gpt-6.3-astra', 'gemini-4-neon'}
+    assert set(before['models']) - set(after['models']) == {'claude-opus-4.8-fast'}
+    changed = {n for n in set(after['models']) & set(before['models'])
+               if after['models'][n] != before['models'][n]}
+    assert changed == {'gemini-4-argon', 'gemini-4-carbon'}
+    assert after['models']['gemini-4-argon']['input'] == 4
+    assert 'gemini-4-argon' not in after['promotion_end']
 
 
 def test_the_rotated_baseline_adds_terra_and_retires_five_rates():
@@ -159,7 +184,7 @@ async def test_refresh_persists_and_new_instance_waits_until_seven_days(tmp_path
         again = p.PricingRefresh(worker.cache_path, clock=lambda: NOW + timedelta(days=1))
         await again.load_cache()
         assert again.next_due == NOW + timedelta(days=7)
-        assert p.get_metadata()['checked_on'] == '2026-11-18'
+        assert p.get_metadata()['checked_on'] == '2026-12-12'
         assert p.get_metadata()['refresh']['last_success_at'] == NOW.isoformat()
         assert p.get_metadata()['refresh']['stale'] is False
 
