@@ -1,7 +1,7 @@
 """GitHub Copilot token-price estimates, not invoices. Author: Zeno Ren.
 
 Snapshot: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
-Bundled 2026-11-18. Rates are USD per million tokens; 1 AI credit = USD 0.01.
+Bundled 2026-12-12. Rates are USD per million tokens; 1 AI credit = USD 0.01.
 Only explicit model IDs/decimal-separator aliases match; no family fallback.
 """
 import asyncio
@@ -19,7 +19,7 @@ import tempfile
 import httpx
 
 SOURCE_URL = 'https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing'
-CHECKED_ON = '2026-11-18'
+CHECKED_ON = '2026-12-12'
 AI_CREDIT_USD = 0.01
 IMAGE_TABLE_HEADERS = ['Model', 'Release status', 'Text input', 'Cached text input',
                        'Image input', 'Cached image input', 'Image output']
@@ -47,11 +47,10 @@ MODELS = {
     'claude-opus-5.5': _rates(4,20,0.2,5),
     'claude-sonnet-5': _rates(2,10,0.2,2.5),
     'claude-sonnet-5.5': _rates(2,10,0.1,2.5),
-    'claude-opus-4.8-fast': _rates(10,50,1,12.5),
     'claude-fable-5': _rates(10,50,1,12.5),
     'claude-fable-5.1': _rates(10,50,0.25,12.5),
     'gemini-3.8-flash': _rates(0.75,3.75,0.075),
-    'gemini-4-argon': _rates(2,10,0.1),
+    'gemini-4-argon': _rates(4,20,0.2),
     'mai-code-1.1-flash': _rates(0.2,1.2,0.02),
     'grok-4.5': _rates(2,6,0.5),
     'grok-4.6': _rates(2,6,0.5),
@@ -60,10 +59,12 @@ MODELS = {
     'gpt-6.2-astra': _rates(8,40,0.4,10),
     'gpt-6.2-sol': _rates(2,10,0.1,2.5),
     'claude-fable-5.2': _rates(8,40,0.2,10),
-    'gemini-4-carbon': _rates(2,10,0.1),
+    'gemini-4-carbon': _rates(4,20,0.2),
     'gemini-4-hydrogen': _rates(1.5,7.5,0.075),
     'mai-code-2': _rates(0.5,2.5,0.025),
     'mai-code-2-flash': _rates(0.05,0.25,0.005),
+    'gpt-6.3-astra': _rates(8,40,0.4,10),
+    'gemini-4-neon': _rates(3,15,0.15),
 }
 LONG_CONTEXT = {
     'gpt-5.6-luna': (200000,_rates(0.4,1.8,0.04,0.5)),
@@ -79,11 +80,10 @@ LONG_CONTEXT = {
     'grok-4.7': (200000,_rates(4,12,1)),
     'gpt-6.2-astra': (272000,_rates(16,60,0.8,20)),
     'gpt-6.2-sol': (272000,_rates(4,15,0.2,5)),
+    'gpt-6.3-astra': (272000,_rates(16,60,0.8,20)),
 }
 PROMOTION_END = {
     'gemini-3.8-flash': date(2026,12,31),
-    'gemini-4-argon': date(2026,11,30),
-    'gemini-4-carbon': date(2026,11,30),
     'mai-code-2': date(2027,5,16),
     'mai-code-2-flash': date(2027,5,16),
 }
@@ -240,6 +240,7 @@ class _PricePage(HTMLParser):
         self.tables, self.notes, self.text = [], {}, []
         self.table = self.row = self.cell = self.note = None
         self.suppressed = self.sup = 0
+        self.heading = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -247,10 +248,14 @@ class _PricePage(HTMLParser):
             self.suppressed += 1
         if self.suppressed:
             return
+        if tag in ('h2', 'h3') and attrs.get('id'):
+            self.heading = attrs['id']
         if tag == 'table':
             if self.table is not None:
                 raise ValueError('Nested pricing table')
-            self.table = {'provider': attrs.get('aria-labelledby'), 'rows': []}
+            # 2026-12 起 GitHub 去掉了表上的 aria-labelledby，改用外层 region div；
+            # provider 回落到紧邻的 h2/h3 锚点（与旧属性取值相同）。
+            self.table = {'provider': attrs.get('aria-labelledby') or self.heading, 'rows': []}
         elif tag == 'tr' and self.table is not None:
             self.row = []
         elif tag in ('td', 'th') and self.row is not None:

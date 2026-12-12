@@ -84,3 +84,23 @@ class ModelsPayloadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gpt63AstraTests(unittest.TestCase):
+    """2026-12-12：GHCP 上线 gpt-6.3-astra（仅 Responses、business seat），
+    Codex 0.176 内置目录还没有它，种子由 gpt-6.2-astra 派生。"""
+
+    def test_seed_has_derived_entry(self):
+        (entry,) = codex_catalog.build({"gpt-6.3-astra"}, "0.176.0")
+        self.assertEqual(entry["slug"], "gpt-6.3-astra")
+        self.assertEqual(entry["display_name"], "GPT-6.3-Astra")
+        self.assertIs(entry["prefer_websockets"], False)
+        self.assertEqual(entry["context_window"], 272000)
+
+    def test_verified_responses_only(self):
+        self.assertEqual(main.OPENAI_COMPAT_DEFAULT_MODELS["gpt-6.3-astra"], (main.RESPONSES_ENTRY_POINT,))
+
+    def test_priced_like_6_2_astra(self):
+        import copilot_pricing
+        self.assertEqual(copilot_pricing.MODELS["gpt-6.3-astra"], copilot_pricing.MODELS["gpt-6.2-astra"])
+        self.assertEqual(copilot_pricing.LONG_CONTEXT["gpt-6.3-astra"], copilot_pricing.LONG_CONTEXT["gpt-6.2-astra"])
