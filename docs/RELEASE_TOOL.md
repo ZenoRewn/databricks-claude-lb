@@ -40,6 +40,8 @@ JSON Patch 在 Kubernetes SDK 完成序列化后，对字面 `<`、`>`、`&` 使
 
 带非空 `target_env` 的计划使用 `lb-release-plan-v2`，使旧版协调器明确拒绝，而不会静默忽略环境变更。新协调器继续接受无环境变更的 v1 历史计划；非空环境变更不能塞进 v1。提交 v2 前必须确认两个协调器都已更新为支持它的镜像。回滚恢复整个原 `env` 列表，包括顺序、`valueFrom`、空值及字段缺失状态，不把原来不存在的配置留在旧镜像上。目标仍须使用不同的不可变镜像引用。
 
+**唯一容忍的 env 差异是 AKS workload identity webhook 的后缀。** 带 `azure.workload.identity/use: "true"` 标签的 Pod 会被 webhook 追加 `AZURE_CLIENT_ID` / `AZURE_TENANT_ID` / `AZURE_FEDERATED_TOKEN_FILE` / `AZURE_AUTHORITY_HOST` 四个字面量，模板里没有。2026-12-12 `lb-gpt63-9f5e86d` 因此在 preflight 停在 `pod_environment_does_not_match_reviewed_image`（生产未动）—— 此前带 `target_env` 的发布都早于该标签启用。`verify_pod_environment` 只在标签存在、名字属于这四个、只有 `value`、整段位于模板 env 之后且不遮蔽模板已声明名字时剥掉它；其余任何差异照旧拒绝。
+
 新镜像预检 Pod 使用计划环境，旧镜像预检 Pod 使用原环境；二者在接受成功前都读回核对镜像、`env` 和 `envFrom`。实际新 Pod 和回滚 Pod 在恢复路由前也需通过对应环境检查。预检的历史成功回执仍按原机制持久化，不因后续 deadline 改写而反复运行。配置在应用启动时加载，以上流程不提供在途请求的热切换。
 
 单写者停止使用受控 Pod finalizer 保留容器终止证据，再允许启动替代实例；不通过 force delete 应用 Pod 冒充排空。未调度且已进入删除的 Pod 单独记录“未分配运行节点”的证据。节点失联而没有终止证据时不会启动另一 writer。

@@ -66,13 +66,36 @@ def apply_environment_overrides(container,plan):
     container['env']=result
 
 
+# AKS workload identity 的 mutating webhook 给带 `azure.workload.identity/use: "true"`
+# 标签的 Pod 追加这四个字面量（模板里没有）。只容忍这一种、精确形状的后缀：
+# 标签存在、名字在集合内、只有 `value`、追加在模板 env 之后、不遮蔽模板已声明的名字。
+WORKLOAD_IDENTITY_LABEL='azure.workload.identity/use'
+WORKLOAD_IDENTITY_ENV=frozenset({'AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_FEDERATED_TOKEN_FILE','AZURE_AUTHORITY_HOST'})
+
+
+def _strip_workload_identity_suffix(pod,env,expected_env):
+    if pod.get('metadata',{}).get('labels',{}).get(WORKLOAD_IDENTITY_LABEL)!='true':return env
+    if not isinstance(env,list) or not isinstance(expected_env,list) or len(env)<=len(expected_env):return env
+    suffix=env[len(expected_env):]
+    declared={entry.get('name') for entry in expected_env if isinstance(entry,dict)}
+    names=[entry.get('name') if isinstance(entry,dict) else None for entry in suffix]
+    if (len(set(names))!=len(names) or any(name not in WORKLOAD_IDENTITY_ENV or name in declared for name in names)
+            or any(set(entry)!={'name','value'} or not isinstance(entry['value'],str) for entry in suffix)):
+        return env
+    return env[:len(expected_env)]
+
+
 def verify_pod_environment(pod,expected_container):
     containers=pod.get('spec',{}).get('containers',[])
     if len(containers)!=1 or containers[0].get('name')!=expected_container.get('name'):
         raise ValueError('environment_container_identity_changed')
     for key in ('env','envFrom'):
-        if ((key in containers[0])!=(key in expected_container)
-                or containers[0].get(key)!=expected_container.get(key)):
+        actual=containers[0].get(key)
+        if key=='env' and 'env' in containers[0]:
+            actual=_strip_workload_identity_suffix(pod,actual,expected_container.get('env') or [])
+            if actual==[] and 'env' not in expected_container:actual=None
+        present=key in containers[0] and actual is not None
+        if present!=(key in expected_container) or actual!=expected_container.get(key):
             raise ValueError('pod_environment_does_not_match_reviewed_image')
 
 
