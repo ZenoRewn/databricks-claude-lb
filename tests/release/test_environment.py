@@ -467,3 +467,44 @@ def test_journal_failure_after_environment_switch_recovers_original_pair(capsys)
     assert container(effects.api.current)['image'] == OLD
     assert container(effects.api.current)['env'] == container(effects.snapshot['deployment'])['env']
     assert 'release_emergency_recovery_unverified' in capsys.readouterr().err
+
+
+WI_ENV = [{'name': 'AZURE_CLIENT_ID', 'value': 'cid'}, {'name': 'AZURE_TENANT_ID', 'value': 'tid'},
+          {'name': 'AZURE_FEDERATED_TOKEN_FILE', 'value': '/var/run/secrets/azure/tokens/azure-identity-token'},
+          {'name': 'AZURE_AUTHORITY_HOST', 'value': 'https://login.microsoftonline.com/'}]
+
+
+def _wi_pod(spec, labelled=True, extra=WI_ENV):
+    pod = {'metadata': {'labels': {'azure.workload.identity/use': 'true'} if labelled else {}},
+           'spec': copy.deepcopy(spec)}
+    pod['spec']['containers'][0].setdefault('env', []).extend(copy.deepcopy(extra))
+    return pod
+
+
+def test_workload_identity_webhook_suffix_is_tolerated():
+    """2026-12-12 lb-gpt63-9f5e86d stopped at preflight: the AKS workload
+    identity webhook appends four AZURE_* literals to every labelled pod."""
+    from operations.release.model import verify_pod_environment
+    value = backend([{'name': MODE, 'value': 'observe'}])
+    spec = value.snapshot['deployment']['spec']['template']['spec']
+    verify_pod_environment(_wi_pod(spec), spec['containers'][0])
+
+
+@pytest.mark.parametrize('case', ['unlabelled', 'unknown_name', 'value_from', 'not_suffix', 'shadows_declared'])
+def test_workload_identity_tolerance_is_narrow(case):
+    from operations.release.model import verify_pod_environment
+    value = backend([{'name': MODE, 'value': 'observe'}])
+    spec = copy.deepcopy(value.snapshot['deployment']['spec']['template']['spec'])
+    extra = copy.deepcopy(WI_ENV)
+    if case == 'unknown_name':
+        extra.append({'name': 'AZURE_OTHER', 'value': 'x'})
+    elif case == 'value_from':
+        extra[0] = {'name': 'AZURE_CLIENT_ID', 'valueFrom': {'secretKeyRef': {'name': 's', 'key': 'k'}}}
+    elif case == 'shadows_declared':
+        spec['containers'][0]['env'].append({'name': 'AZURE_CLIENT_ID', 'value': 'declared'})
+    pod = _wi_pod(spec, labelled=case != 'unlabelled', extra=extra)
+    if case == 'not_suffix':
+        env = pod['spec']['containers'][0]['env']
+        env.insert(0, env.pop())
+    with pytest.raises(ValueError):
+        verify_pod_environment(pod, spec['containers'][0])
