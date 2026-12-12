@@ -86,12 +86,13 @@ Databricks 可选 `endpoints[].models` 白名单使用转换后的原生模型�
 | `INFERENCE_MAX_QUEUED` | 64 |
 | `INFERENCE_QUEUE_TIMEOUT_SECONDS` | 10 |
 | `INFERENCE_BODY_MEMORY_BYTES` | 134217728（128 MiB） |
-| `REQUEST_BODY_TIMEOUT_SECONDS` | 120 |
+| `REQUEST_BODY_TIMEOUT_SECONDS` | 120（总上限；线上 600） |
+| `REQUEST_BODY_IDLE_SECONDS` | 60（两次收到字节之间的最长空档） |
 | `INFERENCE_TENANT_LIMITS` | `{}`，可配 `{"monitor":1}` 等已配置 tenant 的并发限制 |
 
 这些是本地保护参数，尚未部署或按生产负载校准；它们不代表供应商配额。队列在同一 tenant 内保持先来先服务，可跳过已用满自身额度的 tenant 给其他 tenant 空闲槽；取消和“槽刚被授予时取消”的竞态都回收预留。生成完成及其 cleanup 结束后释放槽。
 
-三个推理入口改为边读边检查 64 MiB 单请求上限，同时在整个请求生命周期预留原始输入字节；超过进程输入预算在调用上游前拒绝。上传超时为 408。保留原 Request.body 缓存语义，JSON 根节点不是 object 时明确返回 400。输入预算不是整个 Python 进程 RSS 的硬上限，JSON、图片解码、SSE 缓冲及依赖仍有额外开销，需继续测量 RSS/throttling。
+三个推理入口改为边读边检查 64 MiB 单请求上限，同时在整个请求生命周期预留原始输入字节；超过进程输入预算在调用上游前拒绝。上传超时为 408：连续 `REQUEST_BODY_IDLE_SECONDS` 无字节（停滞）或超过总上限。2026-12-12 起由纯总时长改为「停滞 + 总上限」两道闸，慢但持续的上传（~50 KB/s 传 8–15 MB）不再被切断。请求体可带 `Content-Encoding: zstd`（Codex `enable_request_compression`），解压后仍受 64 MiB 上限与输入预算约束，损坏为 400，其他编码为 415。保留原 Request.body 缓存语义，JSON 根节点不是 object 时明确返回 400。输入预算不是整个 Python 进程 RSS 的硬上限，JSON、图片解码、SSE 缓冲及依赖仍有额外开销，需继续测量 RSS/throttling。
 
 新增 `lb_admission_active/queued/body_bytes/draining`、`lb_admission_rejected_total{reason}` 与排队耗时指标。这里是进程内限制，多副本会使总额度随实例数变化；需要全局配额时不能直接假设这些值跨 Pod 共享。
 
