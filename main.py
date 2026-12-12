@@ -28,7 +28,8 @@ from request_budget import (RequestBudgetMiddleware, headers_received, remaining
                             STARTUP_TIMEOUT as UPSTREAM_STARTUP_TIMEOUT_SECONDS)
 from admission import (AdmissionMiddleware, AdmissionError, CURRENT_LEASE,
                        CONTROLLER as INFERENCE_ADMISSION,
-                       BODY_READ_TIMEOUT as REQUEST_BODY_TIMEOUT_SECONDS)
+                       BODY_READ_TIMEOUT as REQUEST_BODY_TIMEOUT_SECONDS,
+                       BODY_IDLE_TIMEOUT as REQUEST_BODY_IDLE_SECONDS)
 from usage_store import (IO_TIMEOUT as USAGE_IO_TIMEOUT_SECONDS,
                          MAX_BUFFER_EVENTS as USAGE_MAX_BUFFER_EVENTS,
                          FLUSH_BATCH_EVENTS as USAGE_FLUSH_BATCH_EVENTS)
@@ -8491,18 +8492,40 @@ async def _read_bounded_request_body(request: Request):
         declared = 0
     if declared > MAX_RAW_REQUEST_SIZE:
         raise too_large()
+    encoding = request.headers.get('content-encoding', '').strip().lower()
+    if encoding not in ('', 'identity', 'zstd'):
+        note_failure('invalid_input', origin='client')
+        raise HTTPException(status_code=415, detail={'error':{
+            'code':'unsupported_content_encoding','message':'Only zstd request bodies are accepted.'}})
     parts = []
     size = 0
     lease = CURRENT_LEASE.get()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REQUEST_BODY_TIMEOUT_SECONDS
+    stream = request.stream().__aiter__()
     try:
-        async with asyncio.timeout(REQUEST_BODY_TIMEOUT_SECONDS):
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > MAX_RAW_REQUEST_SIZE:
-                    raise too_large()
-                if lease:
-                    lease.reserve_body(len(chunk))
-                parts.append(chunk)
+        # 两道闸：连续 REQUEST_BODY_IDLE_SECONDS 没有字节（真的停滞）或超过总上限。
+        # 2026-12-12 起由纯总时长改来：~50 KB/s 上行传 8–15 MB 时数据一直在到，
+        # 却在 300s 被切断（14 次 408）。
+        while True:
+            wait = min(REQUEST_BODY_IDLE_SECONDS, deadline - loop.time())
+            if wait <= 0:
+                raise TimeoutError
+            try:
+                chunk = await asyncio.wait_for(stream.__anext__(), wait)
+            except StopAsyncIteration:
+                break
+            size += len(chunk)
+            if size > MAX_RAW_REQUEST_SIZE:
+                raise too_large()
+            if lease:
+                lease.reserve_body(len(chunk))
+            parts.append(chunk)
+        body = b''.join(parts)
+        if encoding == 'zstd':
+            body = _decode_zstd_body(body, too_large)
+            if lease and len(body) > size:
+                lease.reserve_body(len(body) - size)
     except AdmissionError as exc:
         request.state.lb_overloaded = True
         raise HTTPException(status_code=503, headers={'Retry-After':'1'}, detail={'error':{
@@ -8511,8 +8534,28 @@ async def _read_bounded_request_body(request: Request):
         note_failure('request_body_timeout', origin='client')
         raise HTTPException(status_code=408, detail={'error':{
             'code':'request_body_timeout','message':'Request upload did not finish within the body read budget.'}}) from None
-    request._body = b''.join(parts)
+    request._body = body
     return request._body
+
+
+def _decode_zstd_body(data: bytes, too_large):
+    """Codex `enable_request_compression` 发 zstd 请求体；解压后仍受 MAX_RAW_REQUEST_SIZE 约束。"""
+    import zstandard
+    try:
+        reader = zstandard.ZstdDecompressor().stream_reader(data)
+        out = bytearray()
+        while True:
+            block = reader.read(1 << 20)
+            if not block:
+                break
+            out += block
+            if len(out) > MAX_RAW_REQUEST_SIZE:
+                raise too_large()
+    except zstandard.ZstdError:
+        note_failure('invalid_input', origin='client')
+        raise HTTPException(status_code=400, detail={'error':{
+            'code':'invalid_content_encoding','message':'Request body is not valid zstd.'}}) from None
+    return bytes(out)
 
 
 @app.post("/v1/messages")

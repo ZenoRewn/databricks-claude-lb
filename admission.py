@@ -14,6 +14,8 @@ MAX_QUEUED = int(os.getenv('INFERENCE_MAX_QUEUED', '64'))
 QUEUE_TIMEOUT = float(os.getenv('INFERENCE_QUEUE_TIMEOUT_SECONDS', '10'))
 BODY_BUDGET = int(os.getenv('INFERENCE_BODY_MEMORY_BYTES', str(128*1024*1024)))
 BODY_READ_TIMEOUT = float(os.getenv('REQUEST_BODY_TIMEOUT_SECONDS', '120'))
+# 两次收到字节之间的最长空档：慢但持续在传的上传不该被总时长切断。
+BODY_IDLE_TIMEOUT = float(os.getenv('REQUEST_BODY_IDLE_SECONDS', '60'))
 TENANT_LIMITS = json.loads(os.getenv('INFERENCE_TENANT_LIMITS', '{}'))
 CURRENT_LEASE = ContextVar('inference_admission_lease', default=None)
 ROUTES = {'/v1/messages','/v1/responses','/v1/chat/completions','/v1/decision'}
@@ -177,6 +179,8 @@ class AdmissionController:
 
 if not math.isfinite(BODY_READ_TIMEOUT) or BODY_READ_TIMEOUT <= 0:
     raise ValueError('Request body timeout must be finite and positive')
+if not math.isfinite(BODY_IDLE_TIMEOUT) or BODY_IDLE_TIMEOUT <= 0:
+    raise ValueError('Request body idle timeout must be finite and positive')
 CONTROLLER = AdmissionController(max_active=MAX_ACTIVE,max_queued=MAX_QUEUED,wait_timeout=QUEUE_TIMEOUT,
                                  body_budget=BODY_BUDGET,tenant_limits=TENANT_LIMITS)
 
