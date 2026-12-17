@@ -81,6 +81,9 @@ data:
         # services.ai.azure.com 域名 —— 2026-11-26 实测 cognitiveservices 域名对它回 401。
         # 写成 {对外名: 部署名}，对外名出现在 /v1/models 并用于计价：
         #     decision_deployments: {MAI-Decision-1.1: Decision-1.1}
+        # 图像模型（gpt-image-*）同理不进 deployments：它只走 POST /v1/images/{generations,edits}，
+        # 三张表两两不相交（重叠拒绝启动）。写成 {对外名: 部署名} 或列表：
+        #     image_deployments: {gpt-image-2.5: <部署名>}
         - name: eastus2-azure-ai
           endpoint: https://eastus2-azureai-service.cognitiveservices.azure.com
           api_key: ${AZURE_OPENAI_KEY_EASTUS2_AZURE_AI}

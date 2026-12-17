@@ -85,10 +85,10 @@ class FailureAttributionTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_three_providers_share_the_failure_shape(self):
         """三个 provider 的收尾必须同形 —— 运维语义不该按 provider 分叉。
 
-        Copilot 1 处（它一直是做对的）+ Databricks 2 处 + Azure 2 处（503/502 各一）。
+        Copilot 2 处（`_proxy` 与 `proxy_images`）+ Databricks 2 处 + Azure 2 处（503/502 各一）。
         """
         src = __import__("pathlib").Path(main.__file__).read_text(encoding="utf-8")
-        self.assertEqual(src.count('"failure_type": type(last_error).__name__'), 5)
+        self.assertEqual(src.count('"failure_type": type(last_error).__name__'), 6)
         self.assertEqual(src.count('"code": "upstream_connect_failed"'), 2,
                          "Databricks + Azure 各一处 503 分支")
 

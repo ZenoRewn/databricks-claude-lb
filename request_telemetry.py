@@ -23,8 +23,8 @@ from safe_diagnostics import safe_fields, safe_identifier, DIAGNOSTIC_DROPS, tra
 
 logger = logging.getLogger('main')
 ROUTES = {'/v1/messages':'messages', '/v1/responses':'responses', '/v1/chat/completions':'chat',
-          '/v1/decision':'decision'}
-APIS = ('messages','responses','chat','decision')
+          '/v1/decision':'decision', '/v1/images/generations':'images', '/v1/images/edits':'images'}
+APIS = ('messages','responses','chat','decision','images')
 PROVIDERS = ('databricks','azure_openai','copilot')
 SEND_RESULTS = ('http_1xx', 'http_2xx', 'http_3xx', 'http_4xx', 'http_5xx',
                 'transport_error', 'startup_timeout', 'cancelled', 'unknown')
