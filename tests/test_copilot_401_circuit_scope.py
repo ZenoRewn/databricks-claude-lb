@@ -215,11 +215,12 @@ class OtherProvidersMustNotBePatchedTests(unittest.IsolatedAsyncioTestCase):
     def test_classification_helper_has_exactly_two_call_sites(self):
         """结构守卫：防止后人把这个补丁「顺手」推广到 ADB / Azure 那 4 处。"""
         src = pathlib.Path(main.__file__).read_text(encoding="utf-8")
-        # 1 处定义 + 2 处调用（CopilotProxy._proxy / _stream_response）。注意不能
+        # 1 处定义 + 3 处调用（CopilotProxy._proxy / _stream_response / proxy_images，
+        # 后者是 2026-12-17 的 GHCP 图像入口，仍在 CopilotProxy 内）。注意不能
         # 分别数 "self._classify..." 与 "proxy_self._classify..." —— 后者的子串里
         # 就含前者，会重复计数。
-        self.assertEqual(src.count("_classify_upstream_failure("), 3,
-                         "只有 CopilotProxy._proxy 与 _stream_response 可以调它")
+        self.assertEqual(src.count("_classify_upstream_failure("), 4,
+                         "只有 CopilotProxy._proxy / _stream_response / proxy_images 可以调它")
         # ADB×2 + Azure×2 必须仍是原地字面量赋值。数赋值形式而不是数
         # "not in (401, 403, 429)" —— 后者在 _classify_upstream_failure 的
         # fallback 分支里也有一份（那是 return 而非赋值）。

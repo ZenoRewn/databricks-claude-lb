@@ -396,6 +396,19 @@ RESPONSES_ENTRY_POINT = "/v1/responses"
 CHAT_ENTRY_POINT = "/v1/chat/completions"
 DECISION_ENTRY_POINT = "/v1/decision"
 MESSAGES_ENTRY_POINT = "/v1/messages"
+IMAGES_ENTRY_POINTS = ("/v1/images/generations", "/v1/images/edits")
+IMAGE_OPERATIONS = ("generations", "edits")
+
+# GHCP 图像模型。与对话模型是不相交的候选集：上游 `/models` 把它们标成
+# `capabilities.type: "image"`、只声明两个 images 入口；拿它们走 /responses 或
+# /chat/completions 只会换来上游 400，反之亦然（2026-12-17 business seat 实测
+# 对话模型打 images 入口回 400 `model_not_supported`）。快照只存 id，所以「是不是
+# 图像模型」由这张核验表回答 —— 新上的图像模型要补进来，否则它会被当成对话模型。
+COPILOT_IMAGE_MODELS = {
+    # 2026-12-17 zenoren-icloud 实测：generations 200（~7s，b64_json + usage），
+    # edits 以 multipart 与 JSON 两种形状都 200，`stream: true` 回 400。
+    "gpt-image-2.5-flare": IMAGES_ENTRY_POINTS,
+}
 
 # Copilot 端点用 models=[] 通配时，网关无从知道上游服务哪些模型，所以这里给一份
 # 静态目录。它是 **运维人工核验的时点快照，不是供应商能力认证**，上游随时可能
@@ -2371,6 +2384,9 @@ class AzureOpenAIEndpoint:
     # `/providers/microsoft/v1/systemone`，与 `deployments`（chat/responses）是两个
     # 不相交的候选集 —— 混进去会让两个生成式入口把请求发给一个只会回 404 的部署。
     decision_deployments: dict = field(default_factory=dict)
+    # 图像类部署（gpt-image-*）：对外名 -> 部署名，只说 `/openai/v1/images/*`。
+    # 与上面两张表同理，是第三个不相交的候选集。
+    image_deployments: dict = field(default_factory=dict)
 
     # 运行时统计字段（与 WorkspaceEndpoint 保持一致）
     active_requests: int = field(default=0, repr=False)
@@ -2471,7 +2487,16 @@ def _azure_models_for(endpoint, api_type=None):
     """端点在这个协议面上能服务的模型名：判定面与生成面是不相交的两张表。"""
     if api_type == 'decision':
         return getattr(endpoint, 'decision_deployments', None) or {}
+    if api_type == 'images':
+        return getattr(endpoint, 'image_deployments', None) or {}
     return endpoint.deployments
+
+
+def _image_models() -> set:
+    """图像模型的全集：GHCP 核验表 ∪ Azure 运维声明的 image_deployments。"""
+    endpoints = getattr(getattr(azure_proxy, "load_balancer", None), "endpoints", None) or []
+    return set(COPILOT_IMAGE_MODELS) | {m for ep in endpoints
+                                        for m in (getattr(ep, "image_deployments", None) or {})}
 
 
 DECISION_QUESTION_TYPES = ('noul', 'choice', 'score')
@@ -2502,7 +2527,98 @@ def decision_request_error(body) -> Optional[str]:
     return None
 
 
-def azure_request_url(endpoint, api_type: str) -> str:
+def _image_request_error(message: str) -> HTTPException:
+    note_failure('invalid_input', origin='client')
+    return HTTPException(status_code=400, detail={"error": {"code": "invalid_request", "message": message}})
+
+
+@dataclass
+class ImageRequest:
+    """`/v1/images/*` 的请求体，JSON 或 multipart 两种形状之一。
+
+    两个上游（GHCP、Azure）都只需要改写 `model` 一个字段，其余原样透传：
+    multipart 的文件部分按字节转发，不解码、不重压缩 —— 重写一份上游的图片
+    校验只会漂移。`files` 是 (字段名, 文件名, 字节, content-type) 的有序列表，
+    保留顺序与重复字段名（`image[]` 多图编辑）。
+    """
+    fields: dict
+    files: list = field(default_factory=list)
+    multipart: bool = False
+
+    @property
+    def model(self) -> str:
+        return self.fields["model"]
+
+    @property
+    def has_image(self) -> bool:
+        return bool(self.files) or model_capabilities.payload_has_image(self.fields)
+
+    @classmethod
+    def from_json(cls, body) -> "ImageRequest":
+        if not isinstance(body, dict):
+            raise _image_request_error("JSON body must be an object")
+        return cls._validated(dict(body), [], False)
+
+    @classmethod
+    def from_multipart(cls, raw: bytes, content_type: str) -> "ImageRequest":
+        from email.parser import BytesParser
+        from email import policy
+        try:
+            message = BytesParser(policy=policy.HTTP).parsebytes(
+                b"Content-Type: " + content_type.encode("latin-1") + b"\r\n\r\n" + raw)
+            parts = list(message.iter_parts()) if message.is_multipart() else []
+        except Exception:
+            parts = []
+        if not parts:
+            raise _image_request_error("Malformed multipart/form-data body")
+        fields, files = {}, []
+        for part in parts:
+            name = part.get_param("name", header="content-disposition")
+            if not name:
+                raise _image_request_error("Every multipart part needs a name")
+            payload = part.get_payload(decode=True) or b""
+            filename = part.get_filename()
+            if filename is None:
+                charset = part.get_content_charset() or "utf-8"
+                try:
+                    fields[name] = payload.decode(charset)
+                except (LookupError, UnicodeDecodeError):
+                    raise _image_request_error(f"Field {name!r} is not valid {charset}") from None
+            else:
+                # RFC 7578：缺省是 application/octet-stream，不是 email 库默认的 text/plain。
+                ctype = part.get_content_type() if part.get("content-type") else "application/octet-stream"
+                files.append((name, filename, payload, ctype))
+        return cls._validated(fields, files, True)
+
+    @classmethod
+    def _validated(cls, fields: dict, files: list, multipart: bool) -> "ImageRequest":
+        model = fields.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise _image_request_error("model must be a nonempty string")
+        stream = fields.get("stream")
+        if stream is True or (isinstance(stream, str) and stream.strip().lower() == "true"):
+            # 2026-12-17 GHCP 实测回 400 "streaming image generation is not supported"。
+            raise _image_request_error("image models do not stream")
+        return cls(fields, files, multipart)
+
+    def encode(self, upstream_model: str) -> tuple:
+        """(content bytes, 内容相关请求头)；只把 model 换成上游部署名。"""
+        fields = {**self.fields, "model": upstream_model}
+        if not self.multipart:
+            return json.dumps(fields).encode(), {"Content-Type": "application/json"}
+        # 文本字段也以 (None, value) 走 files：没有文件时 httpx 会把 data= 编成
+        # urlencoded，改变了调用方选的线上格式。
+        request = httpx.Request(
+            "POST", "http://lb.invalid",
+            files=[(k, (None, v if isinstance(v, str) else json.dumps(v))) for k, v in fields.items()]
+            + [(name, (filename, data, ctype)) for name, filename, data, ctype in self.files])
+        return request.read(), {"Content-Type": request.headers["content-type"]}
+
+    def log_view(self) -> dict:
+        return {"model": self.model, "multipart": self.multipart, "files": len(self.files)}
+
+
+def azure_request_url(endpoint, api_type: str, operation: Optional[str] = None) -> str:
     """Azure Foundry 的 v1 GA 请求 URL。
 
     v1 GA **不带 `api-version`**，部署名作为 body 里的 `model` 而非 URL 路径的一段
@@ -2511,7 +2627,10 @@ def azure_request_url(endpoint, api_type: str) -> str:
 
     三个调用点（首发与两条重试路径）共用这里，避免再出现版本号只改了一半的情况。
     """
-    path = AZURE_DECISION_PATH if api_type == 'decision' else AZURE_V1_PATHS.get(api_type)
+    if api_type == 'images':
+        path = f"/openai/v1/images/{operation}" if operation in IMAGE_OPERATIONS else None
+    else:
+        path = AZURE_DECISION_PATH if api_type == 'decision' else AZURE_V1_PATHS.get(api_type)
     if path is None:
         raise ValueError(f'unsupported Azure api_type: {api_type!r}')
     return f"{str(endpoint.endpoint).rstrip('/')}{path}"
@@ -2626,7 +2745,14 @@ def _copilot_support_reason(endpoint, model, api_type=None, *,
         return reason
     if endpoint.models and model not in endpoint.models:
         return 'not_in_configured_models'
-    if api_type is not None and api_type not in endpoint.api_types:
+    if api_type is None:
+        return None
+    # 图像模型与对话模型互不相通：任何一侧走错入口都只会换来上游 400。
+    # `api_types` 只约束两个对话入口，图像入口不受它限制。
+    is_image = model in _image_models()
+    if api_type == 'images':
+        return None if is_image else 'api_type_unsupported'
+    if api_type not in endpoint.api_types or is_image:
         return 'api_type_unsupported'
     return None
 
@@ -4458,7 +4584,17 @@ class AzureOpenAIProxy:
         """
         return await self._proxy(body, stream=False, api_type="decision")
 
-    async def _proxy(self, body: dict, stream: bool, api_type: str):
+    async def proxy_images(self, request: "ImageRequest", operation: str):
+        """代理 `/openai/v1/images/{generations,edits}`，只有非流式。
+
+        与判定面一样走同一条重试/熔断/结算路径（`_proxy`），区别只在请求体：
+        multipart 不能用 `json=` 发，所以以预编码的字节 + 内容头交给 `_proxy`。
+        """
+        return await self._proxy(request.fields, stream=False, api_type="images",
+                                 image_request=request, operation=operation)
+
+    async def _proxy(self, body: dict, stream: bool, api_type: str, *,
+                     image_request: Optional["ImageRequest"] = None, operation: Optional[str] = None):
         model = body.get("model", "unknown")
         max_retries = 3
         last_error = None
@@ -4470,7 +4606,7 @@ class AzureOpenAIProxy:
 
         for attempt in range(max_retries):
             endpoint = self.load_balancer.select_endpoint_for_model(
-                model, tried=tried, api_type="decision" if api_type == "decision" else None)
+                model, tried=tried, api_type=api_type if api_type in ("decision", "images") else None)
             if not endpoint:
                 declared = [ep for ep in self.load_balancer.endpoints
                             if model in _azure_models_for(ep, api_type)]
@@ -4481,6 +4617,9 @@ class AzureOpenAIProxy:
                     detail={"error": {"message": f"No endpoint available for model '{model}'"}},
                 )
 
+            # 编码放在取 lease 之前：lease 之后、try 之外的异常不会被结算。
+            content, content_headers = (image_request.encode(endpoint.image_deployments[model])
+                                        if image_request is not None else (None, {}))
             observe_route_budget('azure_openai', api_type, model, body, endpoint.name)
             attempt_lease = await self.load_balancer.on_request_start(endpoint)
             tried.add(endpoint.name)
@@ -4496,14 +4635,16 @@ class AzureOpenAIProxy:
                 )
                 attempt_ended = True
 
-            url = azure_request_url(endpoint, api_type)
-            label = {"responses": "Responses", "decision": "Decision"}.get(api_type, "Chat")
+            url = azure_request_url(endpoint, api_type, operation)
+            label = {"responses": "Responses", "decision": "Decision", "images": "Images"}.get(api_type, "Chat")
             headers = await azure_auth_headers(endpoint)
             logger.info(f"[Azure {label}][{model}] -> {endpoint.name} (attempt {attempt + 1})")
             # 判定面的对外名与部署名可以不同（`MAI-Decision-1.1` -> `Decision-1.1`），
             # 上游只认部署名；用量与日志仍记对外名，与调用方看到的一致。
             upstream_body = ({**body, "model": endpoint.decision_deployments[model]}
                              if api_type == "decision" else body)
+            if image_request is not None:
+                headers = {**headers, **content_headers}
 
             try:
                 if stream:
@@ -4512,7 +4653,8 @@ class AzureOpenAIProxy:
                         endpoint, url, body, headers, model, api_type, start_time, attempt_lease=attempt_lease
                     )
                 result = await self._normal_request(
-                    endpoint, url, upstream_body, headers, model, api_type, start_time
+                    endpoint, url, upstream_body, headers, model, api_type, start_time,
+                    content=content,
                 )
                 success,neutral = _buffered_settlement(result)
                 await end_attempt(success=success,is_client_error=neutral)
@@ -4584,9 +4726,12 @@ class AzureOpenAIProxy:
                 "failure_type": type(last_error).__name__ if last_error else "unknown",
             }})
 
-    async def _normal_request(self, endpoint, url, body, headers, model: str, api_type: str, start_time: float) -> JSONResponse:
-        """非流式请求；request lease 由调用方 exactly-once 结算。"""
-        response = await inference_call(self.client.post(url, json=body, headers=headers), 'azure_openai', api_type, model=model, endpoint=endpoint.name)
+    async def _normal_request(self, endpoint, url, body, headers, model: str, api_type: str, start_time: float,
+                              content: Optional[bytes] = None) -> JSONResponse:
+        """非流式请求；request lease 由调用方 exactly-once 结算。`content` 是预编码请求体（images）。"""
+        send = (self.client.post(url, content=content, headers=headers) if content is not None
+                else self.client.post(url, json=body, headers=headers))
+        response = await inference_call(send, 'azure_openai', api_type, model=model, endpoint=endpoint.name)
         response.raise_for_status()
 
         return _buffered_result(self,endpoint,response,model,api_type,start_time)
@@ -6597,6 +6742,98 @@ class CopilotProxy:
                                  disconnect_checker=disconnect_checker,
                                  request_id=request_id)
 
+    async def proxy_images(self, request: "ImageRequest", operation: str,
+                           request_id: Optional[str] = None):
+        """代理 GHCP `/v1/images/{generations,edits}`，只有非流式。
+
+        不复用 `_proxy`：那里绝大部分是 Responses 的 opaque-state / 会话亲和 /
+        流式机制，图像请求一样都没有。保留的是同一套规则 —— 候选只经
+        `supports(model, 'images')`、admission lease exactly-once 结算、只有显式
+        429 与「未执行」的传输失败可以重试、执行状态不明不重放（每次生成都计费）、
+        200 但无 `data` 判失败、`model_not_supported` 交给路由层 fallback。
+        """
+        api_type = "images"
+        model = request.model
+        start_time = time.time()
+        tried = set()
+        last_error: Optional[Exception] = None
+        max_retries = 3
+        content, content_headers = request.encode(model)
+        for attempt in range(max_retries):
+            endpoint = self._select_endpoint(model, api_type, tried=tried, body=request.fields)
+            if not endpoint:
+                if self.supports_model(model, api_type):
+                    raise self.load_balancer.unavailable(
+                        [ep for ep in self.load_balancer.endpoints if ep.supports(model, api_type)],
+                        model=model, api_type=api_type, payload=request.fields)
+                raise HTTPException(status_code=404, detail={"error": {
+                    "code": "unsupported_model", "message": "No configured Copilot route for this model"}})
+            tried.add(endpoint.name)
+            lease = await self.load_balancer.on_request_start(
+                endpoint, model=model, api_type=api_type, payload=request.fields)
+            settled = False
+
+            async def settle(success: bool, is_client_error: bool = False, *, cancelled=False):
+                nonlocal settled
+                if not settled:
+                    settled = True
+                    await _finish_cleanup(self.load_balancer.on_request_end(
+                        endpoint, success=success, is_client_error=is_client_error,
+                        lease=lease, cancelled=cancelled))
+            try:
+                headers = {**(await self._build_headers(endpoint, request.has_image)), **content_headers}
+                url = f"{endpoint.session_base_url}/v1/images/{operation}"
+                logger.info(f"[Copilot images][{model}] -> {endpoint.name} {operation} (attempt {attempt + 1})")
+                response = await inference_call(self.client.post(url, content=content, headers=headers),
+                                                'copilot', api_type, model=model, endpoint=endpoint.name)
+                if response.status_code >= 400:
+                    body_text = response.text
+                    if self._is_unsupported_model_error(response.status_code, body_text):
+                        await settle(False, True)
+                        raise _UnsupportedModelError(f"{response.status_code}: {body_text[:200]}")
+                    response.raise_for_status()
+                result = _buffered_result(self, endpoint, response, model, api_type, start_time,
+                                          _request_id_response_headers(request_id))
+                success, neutral = _buffered_settlement(result)
+                await settle(success, neutral)
+                return result
+            except (_UnsupportedModelError, _SemanticResponseError) as exc:
+                await settle(False, getattr(exc, "neutral", True))
+                raise
+            except HTTPException:
+                await settle(False, endpoint.auth_unhealthy)
+                raise
+            except httpx.HTTPStatusError as e:
+                self.global_stats.total_errors += 1
+                status = e.response.status_code
+                await settle(False, self._classify_upstream_failure(status, request_is_stateful=False))
+                if _retry_rejected_response(e.response, attempt, max_retries):
+                    await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
+                    continue
+                detail = _build_upstream_error_detail(
+                    status, e.response.text, "Copilot", endpoint.name,
+                    content_type=e.response.headers.get("content-type", ""),
+                    upstream_headers=e.response.headers, lb_request_id=request_id)
+                _account_terminal_http_error(self, endpoint, model, start_time, api_type, e.response)
+                raise HTTPException(status_code=status, detail=detail,
+                                    headers=_http_error_headers(e.response))
+            except asyncio.CancelledError:
+                await settle(False, True, cancelled=True)
+                raise
+            except Exception as e:
+                last_error = e
+                self.global_stats.total_errors += 1
+                logger.error(f"[Copilot images] {endpoint.name} failed: {type(e).__name__}")
+                await settle(False, isinstance(e, httpx.PoolTimeout) or _graceful_shutdown_failure(e))
+                if _may_replay_transport(e, attempt, max_retries):
+                    await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
+                    continue
+                break
+        raise HTTPException(status_code=503 if _replay_safe_transport_failure(last_error) else 502,
+                            detail={"error": {"code": "upstream_request_failed",
+                                              "message": "Copilot image request failed. Ambiguous execution failures are not replayed.",
+                                              "failure_type": type(last_error).__name__}})
+
     async def _proxy(self, body: dict, stream: bool, api_type: str, disconnect_checker=None,
                      request_id: Optional[str] = None):
         model = body.get("model", "unknown")
@@ -8104,6 +8341,7 @@ def load_config(config_path: str = "config.yaml") -> tuple:
                 weight=ep.get("weight", 1),
                 auth=auth,
                 decision_deployments=_parse_decision_deployments(ep),
+                image_deployments=_parse_image_deployments(ep),
             ))
             logger.info(f"Loaded Azure OpenAI endpoint: {ep['name']} (deployments: {ep.get('deployments', [])})")
 
@@ -8447,10 +8685,19 @@ def _parse_decision_deployments(ep: dict) -> dict:
     写错没有症状（模型只是静默地不出现），所以与 `${ENV}` 引用同一个判断：拒绝启动。
     同一个名字既是生成式部署又是判定部署也拒绝 —— 那会让它同时出现在两张候选表里。
     """
-    raw = ep.get("decision_deployments")
+    return _parse_named_deployments(ep, "decision_deployments", ("deployments",))
+
+
+def _parse_image_deployments(ep: dict) -> dict:
+    """`image_deployments`：形状与校验同 `decision_deployments`，三张表两两不相交。"""
+    return _parse_named_deployments(ep, "image_deployments", ("deployments", "decision_deployments"))
+
+
+def _parse_named_deployments(ep: dict, key: str, disjoint_from: tuple) -> dict:
+    raw = ep.get(key)
     if raw is None:
         return {}
-    where = f'azure_openai.endpoints[{ep.get("name")!r}].decision_deployments'
+    where = f'azure_openai.endpoints[{ep.get("name")!r}].{key}'
     if isinstance(raw, list):
         raw = {item: item for item in raw}
     if not isinstance(raw, dict):
@@ -8458,9 +8705,10 @@ def _parse_decision_deployments(ep: dict) -> dict:
     for public, deployment in raw.items():
         if not (isinstance(public, str) and public.strip() and isinstance(deployment, str) and deployment.strip()):
             raise ValueError(f'{where} entries must be nonempty strings')
-    overlap = set(raw) & set(ep.get("deployments") or [])
-    if overlap:
-        raise ValueError(f'{where} overlaps deployments: {sorted(overlap)}')
+    for other in disjoint_from:
+        overlap = set(raw) & set(ep.get(other) or [])
+        if overlap:
+            raise ValueError(f'{where} overlaps {other}: {sorted(overlap)}')
     return dict(raw)
 
 
@@ -8997,6 +9245,16 @@ def _reject_decision_model_on_openai(model: str, api_type: str):
         }})
 
 
+def _reject_image_model_on_openai(model: str, api_type: str):
+    """图像模型在对话入口上的 400，与判定模型同一个错误码与形状。"""
+    if model in _image_models():
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_api_for_model",
+            "message": (f"Model '{model}' is an image model and is not accessible via the "
+                        f"{api_type} endpoint; use POST /v1/images/generations or /v1/images/edits."),
+        }})
+
+
 def _reject_anthropic_on_openai(model: str):
     """claude-* 默认不走 OpenAI 风格端点；逐模型显式指派后才放行。
 
@@ -9049,6 +9307,8 @@ def _collect_model_catalog(azure=None, copilot=None, databricks=None) -> dict:
             # 这里**要**声明 —— 否则对话客户端会把它当成可聊天的模型去选。
             for model in getattr(ep, "decision_deployments", None) or {}:
                 catalog[str(model)] = (DECISION_ENTRY_POINT,)
+            for model in getattr(ep, "image_deployments", None) or {}:
+                catalog[str(model)] = IMAGES_ENTRY_POINTS
 
     if copilot:
         wildcards = []
@@ -9076,7 +9336,8 @@ def _collect_model_catalog(azure=None, copilot=None, databricks=None) -> dict:
                     # 一旦发现过 capability，核验过的入口就被整个丢掉：2026-10-26
                     # 线上 `/v1/models` 的 `gpt-6.1-sol` 没有 `supported_endpoints`，
                     # 而客户端正是靠它避开那个 400。核验表没覆盖的条目仍然不作断言。
-                    catalog.setdefault(model, OPENAI_COMPAT_DEFAULT_MODELS.get(model, ()))
+                    catalog.setdefault(model, OPENAI_COMPAT_DEFAULT_MODELS.get(model)
+                                       or COPILOT_IMAGE_MODELS.get(model, ()))
         # 通配且从未发现过 capability：它实际能服务什么无从枚举，拿静态核验表
         # 当上限，但仍逐个过 supports()，否则账户限定在目录里会失效。
         for ep in wildcards:
@@ -9463,6 +9724,7 @@ async def _route_openai(body: dict, stream: bool, api_type: str, request_id: Opt
     model = body.get("model", "")
     _reject_anthropic_on_openai(model)
     _reject_decision_model_on_openai(model, api_type)
+    _reject_image_model_on_openai(model, api_type)
 
     azure_supports = _azure_supports_model(model)
     copilot_can = copilot_proxy is not None and copilot_proxy.can_handle(model, api_type)
@@ -9840,6 +10102,104 @@ async def decision(request: Request, x_api_key: Optional[str] = Header(None, ali
     if "azure_openai" not in allowed:
         _reject_provider(allowed, model)
     return await azure_proxy.proxy_decision(body)
+
+
+async def _route_images(request: "ImageRequest", operation: str, request_id: Optional[str] = None):
+    """图像入口的路由：与 `_route_openai` 同一套 provider 规则的非流式子集。
+
+    顺序取 per-model 偏好（默认 Copilot 优先 → Azure），只重排不筛除；per-key
+    allowlist 只做减法。Copilot 只有在**明确未支持该模型**或**全部不可用**时才
+    交给 Azure，执行状态不明的失败不换 provider 重放。
+    """
+    model = request.model
+    copilot_can = copilot_proxy is not None and copilot_proxy.can_handle(model, "images")
+    azure_can = (azure_proxy is not None
+                 and azure_proxy.load_balancer.select_endpoint_for_model(model, api_type="images") is not None)
+    allowed = _allowed_providers(_CURRENT_TENANT.get())
+    if allowed != ALL_PROVIDERS:
+        could_serve = copilot_can or azure_can
+        copilot_can = copilot_can and "copilot" in allowed
+        azure_can = azure_can and "azure_openai" in allowed
+        if could_serve and not (copilot_can or azure_can):
+            _reject_provider(allowed, model)
+    logger.info(f"[route][{request_id or '-'}] api_type=images op={operation} model={model} "
+                f"copilot_can={copilot_can} azure_supports={azure_can}")
+    if not (copilot_can or azure_can):
+        if copilot_proxy and copilot_proxy.supports_model(model, "images"):
+            raise copilot_proxy.load_balancer.unavailable(
+                [ep for ep in copilot_proxy.load_balancer.endpoints if ep.supports(model, "images")],
+                model=model, api_type="images", payload=request.fields)
+        raise HTTPException(status_code=404, detail={"error": {
+            "code": "model_not_found", "message": f"No image route for model '{model}'"}})
+
+    async def copilot_call():
+        return await copilot_proxy.proxy_images(request, operation, request_id=request_id)
+
+    async def azure_call():
+        return await azure_proxy.proxy_images(request, operation)
+
+    order = [p for p in _openai_provider_order(model)
+             if (p == "copilot" and copilot_can) or (p == "azure_openai" and azure_can)]
+    calls = {"copilot": copilot_call, "azure_openai": azure_call}
+    for index, provider in enumerate(order):
+        last = index == len(order) - 1
+        try:
+            return await calls[provider]()
+        except _UnsupportedModelError as e:
+            if last:
+                raise HTTPException(status_code=404, detail={"error": {
+                    "code": "unsupported_model", "provider": provider, "model": model,
+                    "message": f"Upstream rejected image model '{model}': {e}"}}) from e
+        except HTTPException as e:
+            unavailable = (e.status_code == 503 and isinstance(e.detail, dict)
+                           and e.detail.get("error", {}).get("code") == "endpoint_unavailable")
+            if last or not unavailable:
+                raise
+        logger.info(f"[route][{request_id or '-'}] {provider} could not serve image model '{model}', trying next")
+    raise HTTPException(status_code=404, detail={"error": {"message": f"No image route for model '{model}'"}})
+
+
+async def _images_entry(request: Request, x_api_key: Optional[str], operation: str):
+    request_id = (safe_id(request.headers.get("x-request-id")) or f"req_{uuid.uuid4().hex[:8]}")
+    request.state.request_id = request_id
+    actual_key = _extract_api_key(request, x_api_key)
+    if not _verify_lb_api_key(actual_key):
+        logger.warning(f"[Images][{request_id}] auth failed auth_headers={_request_auth_header_names(request)}")
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
+    request.state.tenant = _lookup_tenant(actual_key) or "default"
+    _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
+
+    body_bytes = await _read_bounded_request_body(request)
+    if len(body_bytes) > MAX_RAW_REQUEST_SIZE:
+        raise HTTPException(status_code=413, detail={"error": {"type": "request_too_large",
+            "message": f"Request exceeds LB raw limit ({MAX_RAW_REQUEST_SIZE/1024/1024:.0f}MB)"}})
+    content_type = request.headers.get("content-type", "")
+    if content_type.lower().startswith("multipart/form-data"):
+        image_request = ImageRequest.from_multipart(body_bytes, content_type)
+    else:
+        try:
+            parsed = json.loads(body_bytes)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail={"error": {"message": f"Invalid JSON body: {e}"}})
+        image_request = ImageRequest.from_json(parsed)
+    note_request_context(image_request.model, stream=False, body_size=len(body_bytes))
+    log_event({'kind': 'lb_request_received', 'request_id': request_id,
+               'route': f"/v1/images/{operation}", 'body_size_bytes': len(body_bytes),
+               'stream': False, **image_request.log_view()})
+    return await _route_images(image_request, operation, request_id=request_id)
+
+
+@app.post("/v1/images/generations")
+async def images_generations(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """OpenAI Images 生成：JSON 请求体，原样透传，只改写 model。"""
+    return await _images_entry(request, x_api_key, "generations")
+
+
+@app.post("/v1/images/edits")
+async def images_edits(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """OpenAI Images 编辑：multipart（官方 SDK 形状）或 JSON（`images: [{image_url}]`）。"""
+    return await _images_entry(request, x_api_key, "edits")
 
 
 @app.post("/v1/chat/completions")
@@ -10536,9 +10896,7 @@ async def _validate_credential(provider: str, account: str, secret: str, meta: d
         models = []
         if models_response.status_code == 200:
             payload = decode_json_response(models_response) or {}
-            models = sorted({str(item.get("id")) for item in (payload.get("data") or [])
-                             if isinstance(item, dict) and item.get("id")
-                             and (item.get("capabilities") or {}).get("type") == "chat"})
+            models = _copilot_capability_models(payload)
         return {"ok": True, "sku": data.get("sku"), "chat_enabled": data.get("chat_enabled"),
                 "models": models, "model_count": len(models)}
 
@@ -11122,14 +11480,22 @@ async def _discover_copilot_capability(endpoint: "CopilotEndpoint") -> list:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=502, detail={"error": {
             "code": "capability_discovery_failed", "message": "Unparsable model list."}})
-    # 只收 chat 类：上游同一清单里还有 embeddings（实测 3 个），本网关不提供
-    # embeddings 入口，收进来会让 /models 宣传一个不存在的能力。
-    #
-    # 上游每个条目还自带 supported_endpoints（实测与我手工核验的结果一致），
-    # 用它替代静态注解表是更准的做法，但会改变 capability 的数据形状，留到第二步。
+    return _copilot_capability_models(payload)
+
+
+# 只收网关有入口的类型：上游同一清单里还有 embeddings（实测 3 个）与 decisions
+# （2 个），本网关没有对应的 GHCP 入口，收进来会让 /models 宣传一个不存在的能力。
+# `image` 自 2026-12-17 起有了 `/v1/images/*`。
+#
+# 上游每个条目还自带 supported_endpoints（实测与我手工核验的结果一致），
+# 用它替代静态注解表是更准的做法，但会改变 capability 的数据形状，留到第二步。
+COPILOT_DISCOVERED_TYPES = ("chat", "image")
+
+
+def _copilot_capability_models(payload: dict) -> list:
     return sorted({str(item.get("id")) for item in (payload.get("data") or [])
                    if isinstance(item, dict) and item.get("id")
-                   and (item.get("capabilities") or {}).get("type") == "chat"})
+                   and (item.get("capabilities") or {}).get("type") in COPILOT_DISCOVERED_TYPES})
 
 
 def _copilot_candidate_universe() -> tuple:

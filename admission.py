@@ -18,7 +18,8 @@ BODY_READ_TIMEOUT = float(os.getenv('REQUEST_BODY_TIMEOUT_SECONDS', '120'))
 BODY_IDLE_TIMEOUT = float(os.getenv('REQUEST_BODY_IDLE_SECONDS', '60'))
 TENANT_LIMITS = json.loads(os.getenv('INFERENCE_TENANT_LIMITS', '{}'))
 CURRENT_LEASE = ContextVar('inference_admission_lease', default=None)
-ROUTES = {'/v1/messages','/v1/responses','/v1/chat/completions','/v1/decision'}
+ROUTES = {'/v1/messages','/v1/responses','/v1/chat/completions','/v1/decision',
+          '/v1/images/generations','/v1/images/edits'}
 REASONS = ('queue_full','queue_timeout','body_memory_budget','draining','maintenance')
 
 

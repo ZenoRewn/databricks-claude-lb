@@ -145,6 +145,11 @@ def assess_json(payload, api):
         # Microsoft Decision: success is a typed `answers` object, never prose.
         if isinstance(payload.get('answers'), dict) and payload['answers']:
             return ResultAssessment('completed', usage=usage)
+    elif api == 'images':
+        # Images API: success is a nonempty `data` list (b64_json or url items).
+        data = payload.get('data')
+        if isinstance(data, list) and data and all(isinstance(d, dict) for d in data):
+            return ResultAssessment('completed', usage=usage)
     elif api == 'chat':
         choices = payload.get('choices')
         if isinstance(choices, list) and choices and all(isinstance(c, dict) for c in choices):
