@@ -58,6 +58,7 @@ jobs:
           node tests/test_copilot_pricing_ui.cjs
           node tests/test_dashboard_ui.cjs
           node tests/test_dashboard_routing_ui.cjs
+          node tests/test_dashboard_codex_ui.cjs
           node tests/test_dashboard_panels_ui.cjs
           node tests/test_dashboard_session_ui.cjs
       - name: Import smoke — module & runtime assets present

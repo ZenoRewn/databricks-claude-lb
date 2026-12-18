@@ -360,6 +360,7 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
             <button class="subtab-btn active" id="sub-nav-clientkeys" data-subtab="clientkeys" role="tab" aria-controls="sub-clientkeys" aria-selected="true">客户端密钥</button>
             <button class="subtab-btn" id="sub-nav-routing" data-subtab="routing" role="tab" aria-controls="sub-routing" aria-selected="false" tabindex="-1">路由规则</button>
             <button class="subtab-btn" id="sub-nav-accounts" data-subtab="accounts" role="tab" aria-controls="sub-accounts" aria-selected="false" tabindex="-1">GHCP 账户</button>
+            <button class="subtab-btn" id="sub-nav-codex" data-subtab="codex" role="tab" aria-controls="sub-codex" aria-selected="false" tabindex="-1">Codex 模型</button>
             <button class="subtab-btn" id="sub-nav-credentials" data-subtab="credentials" role="tab" aria-controls="sub-credentials" aria-selected="false" tabindex="-1">上游凭据</button>
             <button class="subtab-btn" id="sub-nav-panel" data-subtab="panel" role="tab" aria-controls="sub-panel" aria-selected="false" tabindex="-1">面板密码</button>
           </div>
@@ -425,6 +426,13 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
             <div id="accountsContent"></div>
             <p class="feedback" id="accountsFeedback" role="status" hidden></p>
             <details class="ops-help"><summary>为什么启用账户后仍没有候选模型？</summary><p>模型侧的指定账户、账户允许模型和上游能力快照共同筛选，任一层都可能排除账户。到「路由规则」选择模型，可查看首个排除原因。候选覆盖只按已知模型计算，不代表实时流量。</p><p><strong>capability 是向上游的时点发现，不是能力认证。</strong>允许模型只能缩小范围，有效集 = capability ∩ 允许模型。停用账户请使用启用开关，不要清空勾选。凭据来源与发现时间可在账户详情中查看。</p></details>
+          </section>
+
+          <section class="subtab-panel" id="sub-codex" role="tabpanel" aria-labelledby="sub-nav-codex">
+            <div class="ops-section-head"><div><h3>Codex 模型</h3><p>控制 Codex 模型选择器里显式列出的条目。Codex App 只能选这里列出的模型。</p></div><button class="btn" id="refreshCodexPanel" type="button">重新读取</button></div>
+            <div id="codexContent"></div>
+            <p class="feedback" id="codexFeedback" role="status" hidden></p>
+            <details class="ops-help"><summary>可见性规则如何生效</summary><p>只能在<strong>网关能路由</strong>的模型里挑：路由不了的、只支持 Chat 的（Codex 只走 Responses）、Claude 都进不了 Codex。种子内的模型带有从 Codex 内置目录取来的真实元数据，可以隐藏；种子外的模型要显示必须选一个种子条目作<strong>模板</strong>，它的上下文窗口、reasoning 档位等全部<strong>推断</strong>自模板，不是该模型自己的 —— 选错可能让 Codex 发出上游不认的参数。</p><p>改动是运行时 overlay，<strong>立即生效</strong>，Codex 下次拉取模型列表时可见。ConfigMap 的 <code>codex_models</code> 段是基线，这里只能清除页面写入的规则。</p></details>
           </section>
 
           <section class="subtab-panel" id="sub-credentials" role="tabpanel" aria-labelledby="sub-nav-credentials">
@@ -560,7 +568,7 @@ const TAB_INFO = {
   copilot: ['GitHub Copilot','Copilot 渠道的请求、账户端点与费用估算。此页为当前进程累计，未知价格不会按零费用处理。'],
   foundry: ['Foundry Claude','Foundry 在 Anthropic Messages 面（/v1/messages）服务 Claude，与 Azure OpenAI 是同一资源的两个面。按 CCU 计量，所以此页不报 per-token 费用 —— 那是未知，不是零。此页为当前进程累计。'],
   history: ['历史用量','查看已持久化的每日请求和模型用量，跨进程保留；未落盘的内存事件不在历史记录中。'],
-  keys: ['密钥与渠道','管理访问边界、模型路由与上游账户。解锁后按任务查看五个子页。']
+  keys: ['密钥与渠道','管理访问边界、模型路由与上游账户。解锁后按任务查看六个子页。']
 };
 function switchTab(tab) {
   if (!TAB_INFO[tab]) return;
@@ -1014,6 +1022,8 @@ async function fetchJSON(url, options = {}) {
       try {
         const body = await response.json();
         error.code = body && body.detail && body.detail.error && body.detail.error.code;
+        // The server's own wording, for 400s where it names exactly what to fix.
+        error.serverMessage = body && body.detail && body.detail.error && body.detail.error.message;
       } catch (ignored) { /* no parsable body; status alone has to do */ }
       throw error;
     }
@@ -1115,6 +1125,7 @@ const PANELS = [
   {url: '/admin/api-keys', container: 'keysContent', label: '密钥', render: p => renderKeys(p)},
   {url: '/admin/model-routing', container: 'routingContent', label: '路由规则', render: p => renderRouting(p)},
   {url: '/admin/copilot/accounts', container: 'accountsContent', label: 'GHCP 账户', render: p => renderAccounts(p)},
+  {url: '/admin/codex-models', container: 'codexContent', label: 'Codex 模型', render: p => renderCodexModels(p)},
   {url: '/admin/credentials', container: 'credentialsContent', label: '凭据', render: p => renderCredentials(p)},
 ];
 
@@ -1134,7 +1145,7 @@ function say(section, state, text) {
 }
 
 // ---- sub-tabs: one job per view ----
-const SUBTABS = ['clientkeys', 'routing', 'accounts', 'credentials', 'panel'];
+const SUBTABS = ['clientkeys', 'routing', 'accounts', 'codex', 'credentials', 'panel'];
 let activeSubtab = 'clientkeys';
 
 function switchSubtab(name) {
@@ -1448,6 +1459,7 @@ function renderPolicyState(policy) {
     '模型优先序 ' + escapeHtml(String(policy.model_preferences ?? 0)),
     '账户限定 ' + escapeHtml(String(policy.model_accounts ?? 0)),
     '账户策略 ' + escapeHtml(String(policy.accounts ?? 0)),
+    'Codex 可见性 ' + escapeHtml(String(policy.codex_visibility ?? 0)),
     // 这几个数只统计存储里的行。config 的 model_routing 基线同样在生效，不单
     // 独报会让「模型优先序 0」与页面上两条正在生效的规则直接矛盾 —— 而存储
     // 不可达时，基线恰好是唯一还在生效的那一层。
@@ -1789,6 +1801,124 @@ async function discoverAccount(account) {
     if (error.status === 401) { expirePanelSession(); return; }
     say('accounts', 'error', error.status === 401 ? '会话无效，请重新解锁。'
       : '未能确认能力发现结果，请重新读取快照：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+// ---------- Codex picker visibility ----------
+// Every reason comes from the server (`codex_catalog.exclusion_reason`, the
+// same function that builds the `models` array). The page only words it; it
+// never decides on its own whether a row would appear in Codex.
+const CODEX_REASON_TEXT = {
+  claude_excluded: 'Claude 不进 Codex',
+  not_routable: '网关当前不可路由',
+  chat_only: '仅 Chat，Codex 只走 Responses',
+  not_in_seed: '种子里没有，需选模板',
+  hidden_by_operator: '运维隐藏',
+  client_version_too_low: '客户端版本过低',
+};
+let codexTemplates = [];
+
+function renderCodexModels(payload) {
+  renderPolicyState(payload.policy);
+  codexTemplates = payload.templates || [];
+  const options = '<option value="">选择模板…</option>' + codexTemplates.map(t =>
+    '<option value="' + escapeHtml(t) + '">' + escapeHtml(t) + '</option>').join('');
+  const rows = (payload.models || []).map(r => {
+    const m = escapeHtml(r.model);
+    const visible = r.reason == null;
+    const status = visible
+      ? '<span class="badge ok">Codex 可见</span>'
+      : '<span class="badge ' + (r.reason === 'hidden_by_operator' ? 'trial' : '') + '">'
+        + escapeHtml(CODEX_REASON_TEXT[r.reason] || r.reason) + '</span>';
+    const notes = [];
+    if (r.inferred_metadata && r.rule && r.rule.template) notes.push('元数据推断自 ' + r.rule.template);
+    if (r.source === 'config') notes.push('规则来自 ConfigMap codex_models');
+    else if (r.source === 'overlay') notes.push('规则来自页面写入');
+    // 只给有效的动作：路由不了 / 仅 Chat / 版本门槛的行按了也不会出现在 Codex 里。
+    const actionable = r.routable && !['chat_only', 'not_routable', 'claude_excluded'].includes(r.reason);
+    let action = '';
+    if (actionable) {
+      if (visible) action = '<button class="btn" type="button" data-codex-hide="' + m + '">隐藏</button>';
+      else if (r.in_seed) action = '<button class="btn" type="button" data-codex-show="' + m + '">显示</button>';
+      else action = '<select data-codex-template="' + m + '" aria-label="' + m + ' 的元数据模板">' + options
+        + '</select> <button class="btn" type="button" data-codex-show-template="' + m + '">按模板显示</button>';
+    }
+    if (r.source === 'overlay') action += ' <button class="btn" type="button" data-codex-reset="' + m + '">清除规则</button>';
+    return '<tr><td><strong class="mono">' + m + '</strong>'
+      + (r.in_seed ? '' : '<span class="ops-identity">种子外</span>') + '</td>'
+      + '<td>' + status + (notes.length ? '<span class="ops-identity">' + escapeHtml(notes.join(' · ')) + '</span>' : '') + '</td>'
+      + '<td class="mono">' + escapeHtml((r.entry_points || []).join(', ') || '—') + '</td>'
+      + '<td>' + action + '</td></tr>';
+  }).join('');
+  document.getElementById('codexContent').innerHTML = rows
+    ? '<div class="table-wrap"><div class="table-scroll"><table id="codexTable"><thead><tr><th>模型</th>'
+      + '<th>Codex 选择器</th><th>已核验入口</th><th></th></tr></thead><tbody>' + rows
+      + '</tbody></table></div><div class="ops-caption">按模板显示的条目元数据是推断的；可见性只在可路由集合内生效。</div></div>'
+    : '<div class="info-box">没有可列出的模型。</div>';
+  document.querySelectorAll('#codexTable [data-codex-hide]').forEach(b => b.addEventListener('click',
+    () => saveCodexVisibility(b.dataset.codexHide, {shown: false})));
+  document.querySelectorAll('#codexTable [data-codex-show]').forEach(b => b.addEventListener('click',
+    () => saveCodexVisibility(b.dataset.codexShow, {shown: true})));
+  document.querySelectorAll('#codexTable [data-codex-show-template]').forEach(b => b.addEventListener('click',
+    () => showWithTemplate(b.dataset.codexShowTemplate)));
+  document.querySelectorAll('#codexTable [data-codex-reset]').forEach(b => b.addEventListener('click',
+    () => resetCodexVisibility(b.dataset.codexReset)));
+}
+
+async function showWithTemplate(model) {
+  const select = Array.from(document.querySelectorAll('[data-codex-template]'))
+    .find(node => node.dataset.codexTemplate === model);
+  const template = select ? select.value : '';
+  if (!template) {
+    say('codex', 'error', model + ' 不在种子里，先选一个元数据模板再显示。');
+    return;
+  }
+  await saveCodexVisibility(model, {shown: true, template});
+}
+
+async function saveCodexVisibility(model, body) {
+  if (keysInFlight) return;
+  if (!panelReady('codex')) return;
+  if (body.template && !confirm(model + ' 将以 ' + body.template + ' 为模板出现在 Codex 里。\n\n'
+      + '上下文窗口、reasoning 档位等元数据全部取自模板，不是该模型自己的。立即生效。确认继续？')) return;
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  say('codex', 'pending', '正在保存 ' + model + ' 的 Codex 可见性…');
+  try {
+    const result = await fetchJSON('/admin/codex-models/' + encodeURIComponent(model),
+      {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+    if (!panelRequestCurrent(epoch)) return;
+    const visible = result.reason == null;
+    say('codex', 'success', model + (body.shown ? (visible ? ' 已显示在 Codex 里。' : ' 规则已保存，但仍不可见：'
+      + (CODEX_REASON_TEXT[result.reason] || result.reason) + '。') : ' 已隐藏。'));
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/codex-models');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('codex', 'error', '未能保存 Codex 可见性：' + (error.status === 400 && error.serverMessage
+      ? error.serverMessage : error.message));
+  } finally { keysInFlight = false; }
+}
+
+async function resetCodexVisibility(model) {
+  if (keysInFlight) return;
+  if (!panelReady('codex')) return;
+  if (!confirm('清除 ' + model + ' 的页面规则，回到 ConfigMap 基线（未声明则为种子默认）。立即生效。确认继续？')) return;
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  say('codex', 'pending', '正在清除 ' + model + ' 的规则…');
+  try {
+    const result = await fetchJSON('/admin/codex-models/' + encodeURIComponent(model), {method: 'DELETE'});
+    if (!panelRequestCurrent(epoch)) return;
+    say('codex', 'success', model + ' 的规则已清除，现在' + (result.reason == null ? '在 Codex 里可见。'
+      : '不可见：' + (CODEX_REASON_TEXT[result.reason] || result.reason) + '。'));
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/codex-models');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('codex', 'error', '未能确认清除结果，请重新读取：' + error.message);
   } finally { keysInFlight = false; }
 }
 
@@ -3154,6 +3284,7 @@ document.getElementById('addCredential').addEventListener('click', () => {
 syncCredentialFields();
 for (const [id, url, section] of [['refreshKeysPanel', '/admin/api-keys', 'clientkeys'],
     ['refreshAccountsPanel', '/admin/copilot/accounts', 'accounts'],
+    ['refreshCodexPanel', '/admin/codex-models', 'codex'],
     ['refreshCredentialsPanel', '/admin/credentials', 'credentials']]) {
   document.getElementById(id).addEventListener('click', () => {
     if (!keysInFlight && panelReady(section)) reloadPanel(url);

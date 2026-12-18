@@ -361,7 +361,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.failing = patch.object(store, '_backend_load', side_effect=OSError('db down'))
         self.failing.start()
         for name in ('_backend_load_accounts', '_backend_load_preferences',
-                     '_backend_load_model_accounts', '_backend_load_panel_password'):
+                     '_backend_load_model_accounts', '_backend_load_panel_password',
+                     '_backend_load_codex_visibility'):
             p = patch.object(store, name, side_effect=OSError('db down'))
             p.start()
             self.addCleanup(p.stop)
@@ -381,7 +382,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(store, '_backend_load_preferences',
                              return_value={'gpt-5.4': ('copilot',)}), \
                 patch.object(store, '_backend_load_model_accounts', return_value={}), \
-                patch.object(store, '_backend_load_panel_password', return_value=None):
+                patch.object(store, '_backend_load_panel_password', return_value=None), \
+                patch.object(store, '_backend_load_codex_visibility', return_value={}):
             await asyncio.wait_for(task, timeout=2)
         self.assertTrue(store.fully_loaded)
         self.assertEqual(store.status()['state'], 'loaded')

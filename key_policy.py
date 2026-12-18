@@ -278,7 +278,8 @@ def mask(key: str) -> str:
 class KeyPolicyStore:
     """Tenant → allowed providers, cached in memory and persisted per backend."""
 
-    def __init__(self, storage_config: Optional[dict] = None, *, routing_baseline=None):
+    def __init__(self, storage_config: Optional[dict] = None, *, routing_baseline=None,
+                 codex_baseline=None):
         config = storage_config or {}
         self._config = config
         requested = config.get('type', 'memory')
@@ -297,6 +298,10 @@ class KeyPolicyStore:
         self._baseline_accounts = {model: rule['copilot_accounts']
                                    for model, rule in self._baseline.items()
                                    if 'copilot_accounts' in rule}
+        # Codex picker visibility: config `codex_models` is the baseline, stored
+        # rows the overlay. Already validated by `codex_catalog.parse_visibility`.
+        self._codex_baseline = dict(codex_baseline or {})
+        self._codex_visibility: dict = {}
         # One-way verifier for the panel password, or None for "no overlay".
         self._panel_password: Optional[str] = None
         self._state = 'unavailable'
@@ -365,6 +370,7 @@ class KeyPolicyStore:
                 preferences = await self._backend_load_preferences()
                 model_accounts = await self._backend_load_model_accounts()
                 panel_password = await self._backend_load_panel_password()
+                codex_visibility = await self._backend_load_codex_visibility()
         except Exception as exc:
             self._last_error_type = type(exc).__name__
             # Never loaded → no restriction; loaded before → keep enforcing it.
@@ -376,6 +382,7 @@ class KeyPolicyStore:
         self._preferences = preferences
         self._model_accounts = model_accounts
         self._panel_password = panel_password
+        self._codex_visibility = codex_visibility
         self._state = 'loaded'
         self._last_loaded_at = time.time()
         self._full_load_at = self._last_loaded_at
@@ -403,6 +410,7 @@ class KeyPolicyStore:
             'accounts': len(self._accounts),
             'model_preferences': len(self._preferences),
             'model_accounts': len(self._model_accounts),
+            'codex_visibility': len(self._codex_visibility),
             'last_loaded_at': self._last_loaded_at,
             'last_error_type': self._last_error_type,
             'unrestricted_when_unavailable': True,
@@ -416,6 +424,42 @@ class KeyPolicyStore:
             # fall out of step with the load itself.
             'recovering': self.backend != 'memory' and not self.fully_loaded,
         }
+
+    # -- Codex picker visibility -----------------------------------------
+
+    def codex_visibility_resolution(self, model: str) -> tuple:
+        """`(rule, source)` where source is 'overlay', 'config' or None."""
+        if self._state != 'unavailable' and model in self._codex_visibility:
+            return dict(self._codex_visibility[model]), 'overlay'
+        if model in self._codex_baseline:
+            return dict(self._codex_baseline[model]), 'config'
+        return None, None
+
+    def codex_visibility(self) -> dict:
+        """Effective rules: baseline with the overlay laid over it."""
+        merged = {m: dict(r) for m, r in self._codex_baseline.items()}
+        if self._state != 'unavailable':
+            merged.update({m: dict(r) for m, r in self._codex_visibility.items()})
+        return merged
+
+    async def set_codex_visibility(self, model: str, *, shown, template=None) -> dict:
+        import codex_catalog  # local: codex_catalog has no dependency on this module
+        rule = codex_catalog.validate_rule(model, {'shown': shown, 'template': template})
+        key = model.strip()
+        async with self._lock:
+            async with asyncio.timeout(IO_TIMEOUT):
+                await self._backend_write_codex_visibility(key, rule)
+                self._codex_visibility[key] = rule
+            if self._state == 'unavailable':
+                self._state = 'loaded'
+                self._last_loaded_at = time.time()
+        return rule
+
+    async def clear_codex_visibility(self, model: str) -> None:
+        async with self._lock:
+            async with asyncio.timeout(IO_TIMEOUT):
+                await self._backend_delete_codex_visibility(model)
+                self._codex_visibility.pop(model, None)
 
     # -- per-model provider preference -----------------------------------
 
@@ -937,6 +981,52 @@ class KeyPolicyStore:
     def _panel_password_path(self):
         return self._path.parent / 'panel_password.json'
 
+    async def _backend_load_codex_visibility(self) -> dict:
+        def decode(shown, template):
+            return {'shown': bool(shown), 'template': template or None}
+        if self.backend == 'mysql':
+            await self._ensure_pool()
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute('SELECT model, shown, template FROM codex_model_visibility')
+                    rows = await cur.fetchall()
+            return {row[0]: decode(row[1], row[2]) for row in rows}
+        if self.backend == 'json':
+            path = self._codex_visibility_path()
+            if not path.exists():
+                return {}
+            raw = json.loads(path.read_text() or '{}')
+            return {m: decode(r.get('shown'), r.get('template')) for m, r in raw.items()}
+        return {m: dict(r) for m, r in self._codex_visibility.items()}
+
+    async def _backend_write_codex_visibility(self, model: str, rule: dict) -> None:
+        if self.backend == 'mysql':
+            await self._ensure_pool()
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        'INSERT INTO codex_model_visibility (model, shown, template) VALUES (%s, %s, %s) '
+                        'ON DUPLICATE KEY UPDATE shown = VALUES(shown), template = VALUES(template)',
+                        (model, int(rule['shown']), rule['template']))
+            return
+        if self.backend == 'json':
+            merged = {**self._codex_visibility, model: rule}
+            self._atomic_write_json(self._codex_visibility_path(), merged)
+
+    async def _backend_delete_codex_visibility(self, model: str) -> None:
+        if self.backend == 'mysql':
+            await self._ensure_pool()
+            async with self._pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute('DELETE FROM codex_model_visibility WHERE model = %s', (model,))
+            return
+        if self.backend == 'json':
+            merged = {m: r for m, r in self._codex_visibility.items() if m != model}
+            self._atomic_write_json(self._codex_visibility_path(), merged)
+
+    def _codex_visibility_path(self):
+        return self._path.parent / 'codex_model_visibility.json'
+
     async def _backend_load_accounts(self) -> dict:
         if self.backend == 'mysql':
             await self._ensure_pool()
@@ -1117,6 +1207,16 @@ class KeyPolicyStore:
                 # 可解开的密文 —— 面板密码只需要验证，所以哈希比封装严格更好：
                 # 即使 LB_CREDENTIAL_KEY 泄露也推不出密码。没有行就是没有
                 # overlay，于是回落到 env 基线。
+                await cur.execute("""
+                    CREATE TABLE IF NOT EXISTS codex_model_visibility (
+                        model VARCHAR(190) NOT NULL,
+                        shown TINYINT NOT NULL,
+                        -- 种子外模型的元数据模板（种子 slug）；种子内模型恒为 NULL。
+                        template VARCHAR(190) NULL DEFAULT NULL,
+                        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        PRIMARY KEY (model)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """)
                 await cur.execute("""
                     CREATE TABLE IF NOT EXISTS panel_password (
                         id TINYINT NOT NULL,
