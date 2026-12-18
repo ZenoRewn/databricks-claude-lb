@@ -48,3 +48,13 @@ Codex Desktop（app-server 0.179）发出的 Responses 请求带有 OpenAI 专�
 ## 教训
 
 Codex 相关的请求或目录变更，验收必须使用 App 自带的 codex 二进制（`/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`），不能只用独立 CLI。
+
+## 追加：`90d6616` 修复会话中途从 Gemini 切到 grok 时 400（PR #103）
+
+`2ee22f8` 上线后，用户在 Codex App 中 grok-4.7 仍报 `Bad Request`（req `d15d1465…`）。该会话先用 gemini-4-carbon、再切到 grok-4.7：历史里的 reasoning 项带着 Gemini 桥写入的 `lbchat1:` encrypted_content，grok 原生 Responses 解不开即 400，gpt-* 静默忽略。原样回放复现：保留该字段 400、删除 200。
+
+修复：原生兼容路径（`RESPONSES_COMPAT_MODELS`）剥离桥生成的 opaque，桥路径保留并照常解开。镜像 `sha256:f1c27ab7ead5c98f1fb649d179271908be195ba7e2ddbac764c8771ba5300351`，发布 `lb-grokreason-90d6616` 一次 succeeded，`/version` 为 `90d6616` / `matched`；协调器无需重建。
+
+生产验证：失败会话原样回放 grok / gemini-4-neon / gpt-6.2-sol 均 200；用 App 自带 codex 0.179 先以 gemini-4-carbon 首轮、再 resume 切到 grok-4.7（effort=ultra），grok 正确记得暗号并执行工具。
+
+另：本次发布前 Azure 登录过期（`az acr login` 失败），用户重新登录后切到 ACR 所在订阅继续。镜像推送后先核对 digest 再写 profile。

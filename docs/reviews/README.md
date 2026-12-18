@@ -6,6 +6,7 @@ Author: Zeno Ren
 
 | 日期 | 范围 | 入口 |
 |---|---|---|
+| 2026-12-18 | **AKS 发布** `90d6616`：会话中途从 Gemini 切到 grok 时，桥写入的 `lbchat1:` reasoning opaque 被回放给 grok 导致 400；原生兼容路径剥离该字段 | [发布回执（追加节）](2026-12-18-codex-app-request-compat/REPORT.md) |
 | 2026-12-18 | **AKS 发布** `2ee22f8`：Codex App 0.179 请求兼容 —— App 把工具放进 `additional_tools` 输入项并使用 namespace / custom 工具等扩展，grok-4.7 对 7 类形状各 400、Gemini 桥不认 `additional_tools`。共享规范化层降为普通 function 并还原调用；协调器同步重建；以 App 自带 codex 二进制验收 | [发布回执](2026-12-18-codex-app-request-compat/REPORT.md) |
 | 2026-12-18 | **AKS 发布** `25c7a68`：Responses→Chat 桥让 Codex 可用 Gemini 4（三个模型进 Codex 目录，元数据取上游真实值）；grok-4.7 `ultra` 自动降到 `max`。新增运行模块，协调器同步重建；独立评审抓到首帧前断开漏 lease 等 3 项，已修 | [发布回执](2026-12-18-gemini-responses-bridge/REPORT.md) |
 | 2026-12-18 | **AKS 发布** `c2e7c93`：Grok/Gemini 目录按实测修正（下线 3 个、新增 Gemini 4 三个 chat-only；ZenoRewn 快照过期重新 discover，icloud 放行 Gemini 4）；新增「Codex 模型」子页与 `/admin/codex-models`，可隐藏种子条目或以模板显示种子外模型。首次提交排空超时回滚；`25dca66` 上线核验发现无 Responses 入口的规则能以 200 落库，`c2e7c93` 改为 400 | [发布回执](2026-12-18-codex-model-visibility/REPORT.md) |
