@@ -18,7 +18,7 @@ const PAYLOAD = {
     row('grok-4.7', {reason: 'not_in_seed', in_seed: false}),
     row('mai-code-1.1-flash', {reason: null, in_seed: false, inferred_metadata: true,
       rule: {shown: true, template: 'gpt-6.2-sol'}, source: 'config'}),
-    row('gemini-4-neon', {reason: 'no_responses_entry', in_seed: false, entry_points: ['/v1/chat/completions']}),
+    row('gpt-4o', {reason: 'no_responses_entry', in_seed: false, entry_points: ['/v1/chat/completions']}),
     row('gpt-6-luna', {reason: 'not_routable', routable: false, entry_points: []}),
     row('<img onerror=bad>', {reason: 'not_in_seed', in_seed: false}),
   ],
@@ -77,7 +77,7 @@ vm.runInContext('panelSession = {authenticated:true, expiresAt:Date.now()+180000
   // ---- 渲染：每一行都说清在不在、为什么 ----
   context.renderCodexModels(PAYLOAD);
   const table = element('codexContent').innerHTML;
-  for (const model of ['gpt-6.2-sol', 'gpt-6.1-sol', 'grok-4.7', 'mai-code-1.1-flash', 'gemini-4-neon']) {
+  for (const model of ['gpt-6.2-sol', 'gpt-6.1-sol', 'grok-4.7', 'mai-code-1.1-flash', 'gpt-4o']) {
     assert.match(table, new RegExp(model.replace(/\./g, '\\.')), model + ' must be listed');
   }
   assert.doesNotMatch(table, /<img onerror/, 'model names must be escaped');
@@ -88,7 +88,7 @@ vm.runInContext('panelSession = {authenticated:true, expiresAt:Date.now()+180000
   assert.match(table, /元数据推断自 gpt-6\.2-sol/, 'a templated row names its template');
   assert.match(table, /ConfigMap/, 'a config-sourced rule must say where it lives');
   // 不能显示的行没有开关：给一个按了也没用的按钮比没有更糟。
-  assert.doesNotMatch(table, /data-codex-show="gemini-4-neon"/);
+  assert.doesNotMatch(table, /data-codex-show="gpt-4o"/);
   assert.doesNotMatch(table, /data-codex-show="gpt-6-luna"/);
   assert.match(table, /data-codex-hide="gpt-6\.2-sol"/);
   assert.match(table, /data-codex-show="gpt-6\.1-sol"/);

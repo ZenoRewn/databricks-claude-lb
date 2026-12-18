@@ -67,7 +67,7 @@ class RuleParsingTests(unittest.TestCase):
 
 class BuildTests(unittest.TestCase):
     ROUTABLE = {'gpt-6.1-sol': (R,), 'gpt-6.2-sol': (R,), 'grok-4.7': (R,),
-                'gemini-4-neon': (C,), 'kimi-k3': ()}
+                'gpt-4o': (C,), 'kimi-k3': ()}
 
     def test_no_rules_keeps_todays_behaviour(self):
         self.assertEqual(slugs(codex_catalog.build(self.ROUTABLE, None)),
@@ -103,8 +103,8 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(codex_catalog.exclusion_reason(model, routable, None, {}), 'no_responses_entry')
 
     def test_a_no_responses_entry_model_never_enters_even_with_a_template(self):
-        rules = codex_catalog.parse_visibility({'gemini-4-neon': {'shown': True, 'template': 'gpt-6.2-sol'}})
-        self.assertNotIn('gemini-4-neon', slugs(codex_catalog.build(self.ROUTABLE, None, rules)))
+        rules = codex_catalog.parse_visibility({'gpt-4o': {'shown': True, 'template': 'gpt-6.2-sol'}})
+        self.assertNotIn('gpt-4o', slugs(codex_catalog.build(self.ROUTABLE, None, rules)))
 
     def test_a_templated_model_inherits_the_templates_minimum_version(self):
         rules = codex_catalog.parse_visibility({'grok-4.7': {'shown': True, 'template': 'gpt-6.2-sol'}})
@@ -123,7 +123,7 @@ class ReasonTests(unittest.TestCase):
             'gpt-6.2-sol': None,
             'gpt-6.1-sol': 'hidden_by_operator',
             'grok-4.7': 'not_in_seed',
-            'gemini-4-neon': 'no_responses_entry',
+            'gpt-4o': 'no_responses_entry',
             'mai-code-1.1-flash': 'not_routable',
             'claude-opus-5.5': 'claude_excluded',
         }
@@ -138,7 +138,7 @@ class ReasonTests(unittest.TestCase):
         rules = codex_catalog.parse_visibility({
             'gpt-6.1-sol': {'shown': False},
             'grok-4.7': {'shown': True, 'template': 'gpt-6.2-sol'},
-            'gemini-4-neon': {'shown': True, 'template': 'gpt-6.2-sol'}})
+            'gpt-4o': {'shown': True, 'template': 'gpt-6.2-sol'}})
         universe = set(self.ROUTABLE) | set(codex_catalog._seed()) | set(rules)
         for version in (None, '0.150.0', '0.176.0'):
             built = set(slugs(codex_catalog.build(self.ROUTABLE, version, rules)))
@@ -242,7 +242,7 @@ class AdminEndpointTests(unittest.TestCase):
         p = patch.object(main, 'key_policy_store', self.store)
         p.start()
         self.addCleanup(p.stop)
-        catalog = {'gpt-6.1-sol': (R,), 'gpt-6.2-sol': (R,), 'grok-4.7': (R,), 'gemini-4-neon': (C,)}
+        catalog = {'gpt-6.1-sol': (R,), 'gpt-6.2-sol': (R,), 'grok-4.7': (R,), 'gpt-4o': (C,)}
         p = patch.object(main, '_collect_model_catalog', lambda *a, **k: dict(catalog))
         p.start()
         self.addCleanup(p.stop)
@@ -263,7 +263,7 @@ class AdminEndpointTests(unittest.TestCase):
         self.assertIsNone(rows['gpt-6.1-sol']['reason'])
         self.assertTrue(rows['gpt-6.1-sol']['in_seed'])
         self.assertEqual(rows['grok-4.7']['reason'], 'not_in_seed')
-        self.assertEqual(rows['gemini-4-neon']['reason'], 'no_responses_entry')
+        self.assertEqual(rows['gpt-4o']['reason'], 'no_responses_entry')
         self.assertIn('gpt-6.2-sol', body['templates'])
         self.assertEqual(set(body['reasons']), set(codex_catalog.EXCLUSION_REASONS))
 
@@ -295,8 +295,9 @@ class AdminEndpointTests(unittest.TestCase):
                             ('grok-4.7', {'shown': True, 'template': 'nope'}),
                             ('claude-opus-5.5', {'shown': True, 'template': 'gpt-6.2-sol'}),
                             ('gpt-6.1-sol', {}),
-                            # 2026-12-18 线上：这条曾以 200 落库，却永远不会生效。
-                            ('gemini-4-neon', {'shown': True, 'template': 'gpt-6.2-sol'})):
+                            # 2026-12-18 线上：gemini-4-neon（当时仅 chat）的这条规则曾以 200 落库，
+                            # 却永远不会生效。gemini 现在有桥了，用同样仅 chat 的 gpt-4o 钉住这条。
+                            ('gpt-4o', {'shown': True, 'template': 'gpt-6.2-sol'})):
             with self.subTest(model=model, body=body):
                 r = self.client.put('/admin/codex-models/' + model, headers=self.h, json=body)
                 self.assertEqual(r.status_code, 400, r.text)

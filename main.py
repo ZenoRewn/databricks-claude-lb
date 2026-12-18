@@ -1,4 +1,4 @@
-from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops
+from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops, clamp_responses_effort
 from copilot_pricing import record_estimate as record_copilot_estimate, cost_view as copilot_cost_view, summarize_costs as copilot_cost_summary, get_metadata as copilot_pricing_metadata, PricingRefresh
 from copilot_pricing import estimate_history_reference
 from request_telemetry import (TELEMETRY, RequestTelemetryMiddleware, inference_call,
@@ -49,6 +49,7 @@ from responses_item_identity import ResponsesItemIdentity, IdentityNormalization
 # instead of aborting accepted streams (RFC 7540 §6.8, 2026-12-01 incident).
 import h2_graceful_drain
 import codex_catalog
+import responses_chat_bridge
 h2_graceful_drain.install()
 """
 Databricks Claude Load Balancer Proxy for Claude Code
@@ -464,19 +465,33 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     "gpt-4.1-2025-04-14": (CHAT_ENTRY_POINT,),
     "gpt-4o":             (CHAT_ENTRY_POINT,),
     "gpt-4o-mini":        (CHAT_ENTRY_POINT,),
-    # 2026-12-18 实测（business seat）：/v1/responses 回 400 «does not support
-    # Responses API»，chat 200（含流式）。同日 grok-4.6 / gemini-3.8-flash /
-    # gemini-4-argon 两个入口都回 400 model_deprecated，已移出本表（价目保留，
-    # 用于给历史用量计价）。
-    "gemini-4-carbon":    (CHAT_ENTRY_POINT,),
-    "gemini-4-hydrogen":  (CHAT_ENTRY_POINT,),
-    "gemini-4-neon":      (CHAT_ENTRY_POINT,),
+    # 2026-12-18 实测（business seat）：上游 /v1/responses 回 400 «does not support
+    # Responses API»，chat 200（含流式）。网关的 Responses 入口由
+    # `responses_chat_bridge` 翻译成 chat 服务（Codex 只说 Responses），所以两个入口都
+    # 声明；关掉桥（RESPONSES_CHAT_BRIDGE_MODELS=""）时 Responses 那一项随之移除。
+    # 同日 grok-4.6 / gemini-3.8-flash / gemini-4-argon 两个入口都回 400
+    # model_deprecated，已移出本表（价目保留，用于给历史用量计价）。
+    "gemini-4-carbon":    (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
+    "gemini-4-hydrogen":  (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
+    "gemini-4-neon":      (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
 }
 # 2026-10-26 重新核验的结果都在 tests/test_model_catalog.py 里，包括两条**有意
 # 不收录**：`gpt-5.6-sol-fast` 与 `mai-code-2-flash` 实测可用但官方价目页没有它们
 # 的费率（本目录保证每个条目都能被某张表计价）；`kimi-k3` 上游有而网关服务不了，
 # 原因是运维策略（企业号无该能力 + business 号的 allowed_models 不含它），不是
 # 上游缺失。三者都仍可被显式请求。
+
+# Responses → Chat 桥接的模型（逗号分隔；空串 = 关闭）。默认是 2026-12-18 逐个核验过的
+# 三个 gemini-4。名单外的模型在 Responses 入口原样转发，行为与引入桥接前一致。
+RESPONSES_CHAT_BRIDGE_MODELS = frozenset(
+    m.strip().lower() for m in os.getenv(
+        "RESPONSES_CHAT_BRIDGE_MODELS", ",".join(sorted(responses_chat_bridge.DEFAULT_MODELS))).split(",")
+    if m.strip())
+for _model in responses_chat_bridge.DEFAULT_MODELS - RESPONSES_CHAT_BRIDGE_MODELS:
+    # 没有桥就没有 Responses 入口：目录不能宣传一个会 400 的入口。
+    if _model in OPENAI_COMPAT_DEFAULT_MODELS:
+        OPENAI_COMPAT_DEFAULT_MODELS[_model] = tuple(
+            e for e in OPENAI_COMPAT_DEFAULT_MODELS[_model] if e != RESPONSES_ENTRY_POINT)
 
 # 保留 id 视图供既有调用方与测试使用。
 OPENAI_COMPAT_DEFAULT_MODEL_IDS = tuple(OPENAI_COMPAT_DEFAULT_MODELS)
@@ -9910,8 +9925,68 @@ async def _route_openai_chat(body: dict, stream: bool, request_id: Optional[str]
     )
 
 
+async def _route_responses_via_chat(body: dict, stream: bool, request_id: Optional[str] = None,
+                                   disconnect_checker=None):
+    """Responses 请求 → chat 路由 → Responses 响应。见 responses_chat_bridge 的模块说明。
+
+    走**完整的** `_route_openai(api_type='chat')`：账户策略、per-key allowlist、
+    per-model 优先序、Azure fallback、用量与计价全部沿用 chat 面，桥只负责形状。
+    上游在发出任何字节前失败时，`_route_openai` 抛出的 HTTPException 原样上抛（客户端
+    拿到真实状态码）；流开始之后的失败在桥里变成 `response.failed`。
+    """
+    rid = request_id or "-"
+    try:
+        chat_body, ctx = responses_chat_bridge.responses_to_chat(body)
+    except responses_chat_bridge.BridgeError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_for_bridged_model", "type": "invalid_request_error",
+            "message": f"{body.get('model')} is served on /v1/responses through a Chat Completions "
+                       f"bridge, which cannot represent this request: {e}"}}) from e
+    note_parameter_transforms({'other'})
+    if ctx.dropped_tools:
+        note_parameter_drops({'tools'})
+    logger.info(f"[Responses->Chat][{rid}] model={ctx.model} stream={stream} "
+                f"messages={len(chat_body.get('messages', []))} tools={len(chat_body.get('tools', []))} "
+                f"dropped_hosted_tools={ctx.dropped_tools or '-'} effort={chat_body.get('reasoning_effort', '-')}")
+    upstream = await _route_openai(chat_body, stream, "chat", request_id=request_id,
+                                   disconnect_checker=disconnect_checker)
+    passthrough = {k: v for k, v in getattr(upstream, "headers", {}).items()
+                   if k.lower() in ("x-request-id", "openai-request-id", "x-should-retry")}
+    headers = {**passthrough, "X-LB-Protocol-Bridge": "responses-to-chat"}
+    if not stream:
+        if not isinstance(upstream, JSONResponse):
+            raise HTTPException(status_code=502, detail={"error": {
+                "code": "invalid_upstream_response", "message": "Bridge expected a JSON chat completion"}})
+        chat_json = json.loads(upstream.body.decode("utf-8"))
+        return JSONResponse(responses_chat_bridge.chat_json_to_response(chat_json, ctx),
+                            status_code=upstream.status_code, headers=headers)
+    if not isinstance(upstream, StreamingResponse):
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "invalid_upstream_response", "message": "Bridge expected a chat SSE stream"}})
+    source = upstream.body_iterator
+
+    async def raw():
+        async for chunk in source:
+            yield chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+
+    async def release_upstream():
+        # 必须在生成器之外持有 source：一个从未启动的 async generator 被 aclose 时
+        # 不会执行它的 finally，客户端在第一帧之前断开就会漏掉上游 lease。
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            await _finish_cleanup(close())
+    return _LifecycleStreamingResponse(
+        _LifecycleAsyncIterator(responses_chat_bridge.chat_sse_to_responses_sse(raw(), ctx), release_upstream),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
+                 **headers})
+
+
 async def _route_openai_responses(body: dict, stream: bool, request_id: Optional[str] = None,
                                   disconnect_checker=None):
+    if responses_chat_bridge.should_bridge(body.get("model"), enabled=RESPONSES_CHAT_BRIDGE_MODELS):
+        return await _route_responses_via_chat(body, stream, request_id=request_id,
+                                               disconnect_checker=disconnect_checker)
     removed_sampling_fields = _strip_unsupported_responses_sampling_fields(body)
     note_parameter_drops(removed_sampling_fields)
     if removed_sampling_fields:
@@ -9925,6 +10000,13 @@ async def _route_openai_responses(body: dict, stream: bool, request_id: Optional
                 "removed_params": removed_sampling_fields,
             },
         )
+    # 选择器档位来自模板，可能超出模型实测可用范围（grok-4.7 不认 ultra）：降到
+    # 最近可用档而不是让上游 400。只作用于 effort_compat 名单内的模型。
+    clamped = clamp_responses_effort(body)
+    if clamped:
+        note_parameter_transforms({'reasoning_effort'})
+        logger.info(f"[Responses][{request_id or '-'}] reasoning.effort {clamped[0]} -> {clamped[1]} "
+                    f"for model={body.get('model')} (outside verified levels)")
     return await _route_openai(
         body, stream, "responses", request_id=request_id,
         disconnect_checker=disconnect_checker,

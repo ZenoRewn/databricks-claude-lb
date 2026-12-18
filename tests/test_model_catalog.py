@@ -102,11 +102,13 @@ class CatalogMatchesProbedRealityTests(unittest.TestCase):
             'gpt-6.1-terra': (RESPONSES,),
             'gpt-6-astra': (RESPONSES,),
             'gpt-5.4-nano': (RESPONSES,),
-            # 2026-12-18 probes (business seat): 400 «does not support
-            # Responses API» on /v1/responses, 200 on chat, streaming included.
-            'gemini-4-carbon': (CHAT,),
-            'gemini-4-hydrogen': (CHAT,),
-            'gemini-4-neon': (CHAT,),
+            # 2026-12-18 probes (business seat): upstream answers 400 «does not
+            # support Responses API» on /v1/responses and 200 on chat. The gateway's
+            # Responses entry serves them through responses_chat_bridge, so both
+            # entries are advertised.
+            'gemini-4-carbon': (RESPONSES, CHAT),
+            'gemini-4-hydrogen': (RESPONSES, CHAT),
+            'gemini-4-neon': (RESPONSES, CHAT),
         }
         for model, endpoints in expected.items():
             with self.subTest(model=model):
@@ -217,7 +219,7 @@ class DiscoveredCapabilityKeepsVerifiedEntryPointsTests(unittest.IsolatedAsyncio
         catalog = self._catalog()
         self.assertEqual(catalog['gpt-6.1-terra'], (RESPONSES,))
         self.assertEqual(catalog['gpt-6.1-sol'], (RESPONSES,))
-        self.assertEqual(catalog['gemini-4-neon'], (CHAT,))
+        self.assertEqual(catalog['gemini-4-neon'], (RESPONSES, CHAT))
 
     async def test_a_discovered_model_outside_the_verified_table_claims_nothing(self):
         self.assertEqual(self._catalog()['kimi-k3'], ())

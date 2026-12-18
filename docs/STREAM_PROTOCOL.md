@@ -66,6 +66,38 @@ One safe request summary uses `kind=copilot_response_identity`, mode/model/reque
 
 To disable normalization, set mode to `off` and use the controlled restart/rollout procedure; an in-flight request keeps its frozen mode until it ends. This returns new requests to original forwarding and can re-expose the original duplicate-display symptom. Do not discard an active mapping midway through a stream, replay a request, or roll back usage data. Clients using `item_reference` or item retrieval need separate compatibility validation; the current scope assumes full-history input replay with the existing input-ID stripping.
 
+## Responses → Chat bridge
+
+Codex only speaks Responses; GHCP serves `gemini-4-{carbon,hydrogen,neon}` only on
+`/chat/completions` (2026-12-18 probe: `/responses` → 400 «does not support Responses API»).
+`responses_chat_bridge.py` translates the request, sends it through the **full** chat route
+(`_route_openai(..., 'chat')` — account policy, per-key allow-list, per-model order, Azure
+fallback, usage and pricing are the chat surface's, unchanged), then translates the chat stream
+or JSON back into Responses. Responses carry `X-LB-Protocol-Bridge: responses-to-chat`.
+
+- **Terminal states are not invented.** `finish_reason: length` → `response.incomplete`
+  (`max_output_tokens`); an upstream `error` frame, or a stream that ends without any
+  `finish_reason`, → `response.failed`. `response.completed` is emitted only after a real
+  finish reason. Failures before the first upstream byte keep their HTTP status.
+- **Reasoning.** `reasoning_text` streams as `reasoning_summary_text` deltas.
+  `reasoning_opaque` is wrapped into the reasoning item's `encrypted_content` with an
+  `lbchat1:` prefix and unwrapped on the next turn; `encrypted_content` minted by any other
+  model (a Codex session that switched models) is dropped, not forwarded. Measured: upstream
+  answers 200 with a missing or forged opaque, so cross-account replay cannot 401 — it is a
+  context gain, not a correctness dependency.
+- **Tools.** `namespace` tools are flattened to `ns__name`; `custom` (freeform) tools become a
+  function with one `input` string (grammar appended to the description); both are restored
+  exactly on the way back, from the request's own tool table. Hosted tools (`web_search`, …)
+  are dropped and recorded as a parameter drop — Codex sends `web_search` on every request.
+- **Rejected with 400 `unsupported_for_bridged_model`** before any upstream call:
+  `previous_response_id`, `background`, `item_reference`, unknown item or content types,
+  `tool_choice` pointing at a hosted tool.
+- **Effort.** Mapped to the nearest level the model declares upstream
+  (`capabilities.supports.reasoning_effort`): neon/hydrogen `low..xhigh`, carbon `low..high`.
+
+Pinned by `tests/test_responses_chat_bridge.py` against real captured streams in
+`tests/fixtures/gemini_chat_sse/` (billing detail `copilot_usage` stripped).
+
 ## Explicit operational resource policy
 
 Environment variables are parsed at startup/import:
