@@ -4,7 +4,7 @@ Author: Zeno Ren
 
 ## 当前运行版本
 
-最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `c2e7c93`**：Grok/Gemini 目录修正，新增「Codex 模型」可见性子页与 `/admin/codex-models`（新表 `codex_model_visibility` 惰性建立，无迁移）。`REQUEST_BODY_*` 与 identity 名单 env 保持不变。见 [本次回执](reviews/2026-12-18-codex-model-visibility/REPORT.md)。
+最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `25c7a68`**：Responses→Chat 桥（Codex 用 Gemini 4）与 grok 思考档位降级；协调器同步重建。见 [本次回执](reviews/2026-12-18-gemini-responses-bridge/REPORT.md)。
 
 上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
