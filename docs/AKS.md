@@ -4,7 +4,7 @@ Author: Zeno Ren
 
 ## 当前运行版本
 
-最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `0ec8dd2`**：Responses→Chat 桥（Codex 用 Gemini 4）与 grok 思考档位降级；`0ec8dd2` 修复 Gemini 种子条目导致 Codex Desktop 整份目录解析失败。见 [本次回执](reviews/2026-12-18-gemini-responses-bridge/REPORT.md)。
+最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `2ee22f8`**：Codex App 0.179 请求兼容（grok / Gemini），协调器同步重建。见 [本次回执](reviews/2026-12-18-codex-app-request-compat/REPORT.md)。
 
 上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
