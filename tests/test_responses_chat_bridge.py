@@ -489,8 +489,20 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(entry['context_window'], window)
                 self.assertEqual([l['effort'] for l in entry['supported_reasoning_levels']], levels)
                 self.assertIn(entry['default_reasoning_level'], levels)
-                self.assertEqual(entry['apply_patch_tool_type'], 'function')
-                self.assertFalse(entry['supports_search_tool'])
+    def test_gemini_entries_only_change_parse_safe_fields(self):
+        # 2026-12-18 生产：apply_patch_tool_type 改成 "function" 等让 Codex Desktop 0.179
+        # 解析整份 models 失败（`failed to decode models response`，位置正落在 gemini 条目末尾），
+        # App 丢弃整份列表回落旧缓存，连 grok-4.7 也消失。只允许改这些字段，其余与模板逐字段一致。
+        import codex_catalog
+        seed = codex_catalog._seed()
+        allowed = {'slug', 'display_name', 'description', 'context_window', 'max_context_window',
+                   'supported_reasoning_levels', 'default_reasoning_level', 'priority', 'upgrade',
+                   'service_tiers', 'additional_speed_tiers', 'experimental_supported_tools'}
+        for model in ('gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon'):
+            with self.subTest(model=model):
+                changed = {k for k in seed[model] if seed[model][k] != seed['gpt-5.6-luna'].get(k)}
+                self.assertLessEqual(changed, allowed)
+                self.assertEqual(set(seed[model]), set(seed['gpt-5.6-luna']))
 
     def test_bridged_models_reach_the_codex_catalog(self):
         import codex_catalog
