@@ -184,7 +184,7 @@ codex_models:
 ```
 
 - **种子外模型显示必须给模板**，条目整份取自模板，只换 `slug` / `display_name` / `description`。上下文窗口、reasoning 档位等**是模板的**，不是该模型的；面板与 API 标 `inferred_metadata`。
-- **规则不扩大可路由集合**：路由不了的、核验为仅 Chat 的（Codex 只走 Responses）、Claude 都进不去。行上的 `reason` 与 `models` 数组由同一个 `codex_catalog.exclusion_reason()` 判出。
+- **规则不扩大可路由集合**：路由不了的、已核验入口里没有 Responses 的（Chat / 图像 / 判定模型，Codex 只走 Responses）、Claude 都进不去。行上的 `reason` 与 `models` 数组由同一个 `codex_catalog.exclusion_reason()` 判出。
 - **写错拒绝启动**，与 `model_routing` 同一判断。overlay 改动即时生效，不需要重启。
 
 #### 加载失败会重试，不必再滚一次 Pod

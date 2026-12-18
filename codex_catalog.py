@@ -63,7 +63,7 @@ def parse_version(value):
 EXCLUSION_REASONS = (
     "claude_excluded",         # Claude 不进 Codex 目录
     "not_routable",            # 网关现在路由不了它（能力 / 允许模型 / 启用态各层）
-    "chat_only",               # 只有 /v1/chat/completions，Codex 只走 Responses
+    "no_responses_entry",      # 已核验入口里没有 /v1/responses（chat / images / decision），Codex 只走 Responses
     "not_in_seed",             # 种子里没有，且没有运维选的模板
     "hidden_by_operator",      # 运维隐藏
     "client_version_too_low",  # 低于（模板的）minimal_client_version
@@ -136,7 +136,7 @@ def exclusion_reason(model, routable, client_version, rules=None):
         return "not_routable"
     # 只有核验过「仅 chat」的才排除；空元组 = 入口未核验，不替上游断言。
     if entry_points and "/v1/responses" not in entry_points:
-        return "chat_only"
+        return "no_responses_entry"
     template = _template_for(model, rules)
     if template is None:
         return "not_in_seed"

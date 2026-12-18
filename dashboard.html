@@ -432,7 +432,7 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
             <div class="ops-section-head"><div><h3>Codex 模型</h3><p>控制 Codex 模型选择器里显式列出的条目。Codex App 只能选这里列出的模型。</p></div><button class="btn" id="refreshCodexPanel" type="button">重新读取</button></div>
             <div id="codexContent"></div>
             <p class="feedback" id="codexFeedback" role="status" hidden></p>
-            <details class="ops-help"><summary>可见性规则如何生效</summary><p>只能在<strong>网关能路由</strong>的模型里挑：路由不了的、只支持 Chat 的（Codex 只走 Responses）、Claude 都进不了 Codex。种子内的模型带有从 Codex 内置目录取来的真实元数据，可以隐藏；种子外的模型要显示必须选一个种子条目作<strong>模板</strong>，它的上下文窗口、reasoning 档位等全部<strong>推断</strong>自模板，不是该模型自己的 —— 选错可能让 Codex 发出上游不认的参数。</p><p>改动是运行时 overlay，<strong>立即生效</strong>，Codex 下次拉取模型列表时可见。ConfigMap 的 <code>codex_models</code> 段是基线，这里只能清除页面写入的规则。</p></details>
+            <details class="ops-help"><summary>可见性规则如何生效</summary><p>只能在<strong>网关能路由</strong>的模型里挑：路由不了的、没有 Responses 入口的（Chat / 图像 / 判定模型，Codex 只走 Responses）、Claude 都进不了 Codex。种子内的模型带有从 Codex 内置目录取来的真实元数据，可以隐藏；种子外的模型要显示必须选一个种子条目作<strong>模板</strong>，它的上下文窗口、reasoning 档位等全部<strong>推断</strong>自模板，不是该模型自己的 —— 选错可能让 Codex 发出上游不认的参数。</p><p>改动是运行时 overlay，<strong>立即生效</strong>，Codex 下次拉取模型列表时可见。ConfigMap 的 <code>codex_models</code> 段是基线，这里只能清除页面写入的规则。</p></details>
           </section>
 
           <section class="subtab-panel" id="sub-credentials" role="tabpanel" aria-labelledby="sub-nav-credentials">
@@ -1811,7 +1811,7 @@ async function discoverAccount(account) {
 const CODEX_REASON_TEXT = {
   claude_excluded: 'Claude 不进 Codex',
   not_routable: '网关当前不可路由',
-  chat_only: '仅 Chat，Codex 只走 Responses',
+  no_responses_entry: '无 Responses 入口，Codex 用不了',
   not_in_seed: '种子里没有，需选模板',
   hidden_by_operator: '运维隐藏',
   client_version_too_low: '客户端版本过低',
@@ -1835,7 +1835,7 @@ function renderCodexModels(payload) {
     if (r.source === 'config') notes.push('规则来自 ConfigMap codex_models');
     else if (r.source === 'overlay') notes.push('规则来自页面写入');
     // 只给有效的动作：路由不了 / 仅 Chat / 版本门槛的行按了也不会出现在 Codex 里。
-    const actionable = r.routable && !['chat_only', 'not_routable', 'claude_excluded'].includes(r.reason);
+    const actionable = r.routable && !['no_responses_entry', 'not_routable', 'claude_excluded'].includes(r.reason);
     let action = '';
     if (actionable) {
       if (visible) action = '<button class="btn" type="button" data-codex-hide="' + m + '">隐藏</button>';

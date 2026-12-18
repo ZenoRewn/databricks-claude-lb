@@ -18,12 +18,12 @@ const PAYLOAD = {
     row('grok-4.7', {reason: 'not_in_seed', in_seed: false}),
     row('mai-code-1.1-flash', {reason: null, in_seed: false, inferred_metadata: true,
       rule: {shown: true, template: 'gpt-6.2-sol'}, source: 'config'}),
-    row('gemini-4-neon', {reason: 'chat_only', in_seed: false, entry_points: ['/v1/chat/completions']}),
+    row('gemini-4-neon', {reason: 'no_responses_entry', in_seed: false, entry_points: ['/v1/chat/completions']}),
     row('gpt-6-luna', {reason: 'not_routable', routable: false, entry_points: []}),
     row('<img onerror=bad>', {reason: 'not_in_seed', in_seed: false}),
   ],
   templates: ['gpt-6.1-sol', 'gpt-6.2-sol'],
-  reasons: ['claude_excluded', 'not_routable', 'chat_only', 'not_in_seed',
+  reasons: ['claude_excluded', 'not_routable', 'no_responses_entry', 'not_in_seed',
             'hidden_by_operator', 'client_version_too_low'],
   client_version: null, policy: POLICY,
 };
@@ -82,7 +82,8 @@ vm.runInContext('panelSession = {authenticated:true, expiresAt:Date.now()+180000
   }
   assert.doesNotMatch(table, /<img onerror/, 'model names must be escaped');
   assert.match(table, /运维隐藏/, 'hidden_by_operator has a human wording');
-  assert.match(table, /仅 Chat/, 'chat_only has a human wording');
+  assert.match(table, /无 Responses 入口/, 'no_responses_entry has a human wording');
+  assert.doesNotMatch(table, /仅 Chat/, 'image/decision models are not chat models');
   assert.match(table, /网关当前不可路由/, 'not_routable has a human wording');
   assert.match(table, /元数据推断自 gpt-6\.2-sol/, 'a templated row names its template');
   assert.match(table, /ConfigMap/, 'a config-sourced rule must say where it lives');

@@ -96,7 +96,13 @@ class BuildTests(unittest.TestCase):
         rules = codex_catalog.parse_visibility({'mai-code-1.1-flash': {'shown': True, 'template': 'gpt-6.2-sol'}})
         self.assertNotIn('mai-code-1.1-flash', slugs(codex_catalog.build(self.ROUTABLE, None, rules)))
 
-    def test_a_chat_only_model_never_enters_even_with_a_template(self):
+    def test_image_and_decision_models_are_not_called_chat(self):
+        routable = {'gpt-image-2.5-flare': ('/v1/images/generations', '/v1/images/edits'),
+                    'MAI-Decision-1.1': ('/v1/decision',)}
+        for model in routable:
+            self.assertEqual(codex_catalog.exclusion_reason(model, routable, None, {}), 'no_responses_entry')
+
+    def test_a_no_responses_entry_model_never_enters_even_with_a_template(self):
         rules = codex_catalog.parse_visibility({'gemini-4-neon': {'shown': True, 'template': 'gpt-6.2-sol'}})
         self.assertNotIn('gemini-4-neon', slugs(codex_catalog.build(self.ROUTABLE, None, rules)))
 
@@ -117,7 +123,7 @@ class ReasonTests(unittest.TestCase):
             'gpt-6.2-sol': None,
             'gpt-6.1-sol': 'hidden_by_operator',
             'grok-4.7': 'not_in_seed',
-            'gemini-4-neon': 'chat_only',
+            'gemini-4-neon': 'no_responses_entry',
             'mai-code-1.1-flash': 'not_routable',
             'claude-opus-5.5': 'claude_excluded',
         }
@@ -257,7 +263,7 @@ class AdminEndpointTests(unittest.TestCase):
         self.assertIsNone(rows['gpt-6.1-sol']['reason'])
         self.assertTrue(rows['gpt-6.1-sol']['in_seed'])
         self.assertEqual(rows['grok-4.7']['reason'], 'not_in_seed')
-        self.assertEqual(rows['gemini-4-neon']['reason'], 'chat_only')
+        self.assertEqual(rows['gemini-4-neon']['reason'], 'no_responses_entry')
         self.assertIn('gpt-6.2-sol', body['templates'])
         self.assertEqual(set(body['reasons']), set(codex_catalog.EXCLUSION_REASONS))
 
@@ -288,7 +294,9 @@ class AdminEndpointTests(unittest.TestCase):
         for model, body in (('grok-4.7', {'shown': True}),
                             ('grok-4.7', {'shown': True, 'template': 'nope'}),
                             ('claude-opus-5.5', {'shown': True, 'template': 'gpt-6.2-sol'}),
-                            ('gpt-6.1-sol', {})):
+                            ('gpt-6.1-sol', {}),
+                            # 2026-12-18 线上：这条曾以 200 落库，却永远不会生效。
+                            ('gemini-4-neon', {'shown': True, 'template': 'gpt-6.2-sol'})):
             with self.subTest(model=model, body=body):
                 r = self.client.put('/admin/codex-models/' + model, headers=self.h, json=body)
                 self.assertEqual(r.status_code, 400, r.text)
