@@ -173,6 +173,20 @@ model_routing:
 
 工作台列表里这类规则带「配置基线」标记，`/admin/model-routing/{model}` 的 `providers_source` / `copilot_accounts_source` 给出同一件事的机器可读版本。
 
+#### Codex 选择器可见性：`codex_models`
+
+Codex App 只能选 `/models` 响应里 `models` 数组显式列出的条目。默认那份数组 = `codex_models.json` 种子 ∩ 可路由模型，于是种子外的可路由模型（如 `grok-4.7`）在 Codex 里选不到，种子内的也没法藏。工作台「密钥与渠道 → Codex 模型」页（`/admin/codex-models`）写的是 overlay，这一段是基线：
+
+```yaml
+codex_models:
+  gpt-6.1-sol: {shown: false}                      # 隐藏种子条目
+  grok-4.7: {shown: true, template: gpt-6.2-sol}   # 种子外：元数据推断自模板
+```
+
+- **种子外模型显示必须给模板**，条目整份取自模板，只换 `slug` / `display_name` / `description`。上下文窗口、reasoning 档位等**是模板的**，不是该模型的；面板与 API 标 `inferred_metadata`。
+- **规则不扩大可路由集合**：路由不了的、核验为仅 Chat 的（Codex 只走 Responses）、Claude 都进不去。行上的 `reason` 与 `models` 数组由同一个 `codex_catalog.exclusion_reason()` 判出。
+- **写错拒绝启动**，与 `model_routing` 同一判断。overlay 改动即时生效，不需要重启。
+
 #### 加载失败会重试，不必再滚一次 Pod
 
 策略存储过去是 load-once：`reload()` 只在启动时调一次，既没有重试也没有 admin 入口。数据库晚一分钟起来，进程就带着「回落基线」一直跑到下次发布 —— 而 `maxSurge:0/maxUnavailable:1` 的单副本意味着那次重滚本身是一次停服，为的是取回一份从未丢失的状态。

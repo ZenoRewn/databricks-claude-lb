@@ -95,6 +95,15 @@ endpoints:
 #   gpt-6-astra:
 #     providers: [azure_openai]
 
+# Codex 模型选择器可见性（可选）。Codex App 只能选 /models 的 `models` 数组里显式
+# 列出的条目，默认只有 codex_models.json 种子 ∩ 可路由模型。工作台「Codex 模型」页
+# 写的规则是叠在这一段之上的 overlay。写错（种子外模型没给模板、模板不是种子 slug、
+# 给 Claude 写规则）会拒绝启动。规则只能在可路由集合内挑，仅 Chat 的模型进不去。
+#
+# codex_models:
+#   gpt-6.1-sol: {shown: false}                          # 隐藏种子条目
+#   grok-4.7: {shown: true, template: gpt-6.2-sol}       # 种子外：元数据推断自模板
+
 # Token 用量数据持久化（可选）
 # 方式 1: JSON 文件（默认）
 # usage_data_dir: ./usage_data

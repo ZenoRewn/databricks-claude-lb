@@ -8246,11 +8246,13 @@ def resolve_credential(value, *, field: str) -> str:
 # 仓外调用方（release_probe 按四元组解包），而这里与 `API_KEY_TO_TENANT` 是同一个
 # 模式 —— 配置的唯一解析点写入，运行时只读。
 MODEL_ROUTING_BASELINE: Dict[str, dict] = {}
+# config `codex_models:` 段：Codex 选择器可见性的基线（策略库是 overlay）。
+CODEX_VISIBILITY_BASELINE: Dict[str, dict] = {}
 
 
 def load_config(config_path: str = "config.yaml") -> tuple:
     """返回 (ClaudeProxy, Optional[AzureOpenAIProxy], Optional[CopilotProxy], storage_config)"""
-    global MODEL_ROUTING_BASELINE
+    global MODEL_ROUTING_BASELINE, CODEX_VISIBILITY_BASELINE
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
 
@@ -8258,6 +8260,8 @@ def load_config(config_path: str = "config.yaml") -> tuple:
     # 拼法各写一条）不会有任何症状，规则只是静默无效。与 `${ENV}` 引用同一个
     # 判断 —— 拒绝启动是唯一运维能据以行动的版本。
     MODEL_ROUTING_BASELINE = parse_routing_baseline(config.get("model_routing"))
+    # 同理：模板写错、给 Claude 写规则都只会静默无效，所以拒绝启动。
+    CODEX_VISIBILITY_BASELINE = codex_catalog.parse_visibility(config.get("codex_models"))
     if MODEL_ROUTING_BASELINE:
         logger.info("[Routing] config baseline declares %d per-model rule(s): %s",
                     len(MODEL_ROUTING_BASELINE), ", ".join(sorted(MODEL_ROUTING_BASELINE)))
@@ -8528,7 +8532,8 @@ async def lifespan(app: FastAPI):
     # 加载失败不阻止启动 —— 此时不施加任何渠道限制，状态在 /stats 与
     # Dashboard 上显式暴露，而不是静默。
     key_policy_store = KeyPolicyStore(storage_config,
-                                      routing_baseline=MODEL_ROUTING_BASELINE)
+                                      routing_baseline=MODEL_ROUTING_BASELINE,
+                                      codex_baseline=CODEX_VISIBILITY_BASELINE)
     await key_policy_store.start()
     policy_state = key_policy_store.status()
     logger.info("[Policy] provider allow-list store: backend=%s state=%s tenants=%d "
@@ -9394,7 +9399,10 @@ def _build_openai_models_payload(client_version=None) -> dict:
     """
     catalog = _collect_model_catalog()
     entries = [_openai_model_entry(model_id, catalog[model_id]) for model_id in sorted(catalog)]
-    codex_models = codex_catalog.build(set(catalog), client_version) if client_version else []
+    # 4. 运维可见性规则（`/admin/codex-models`）：隐藏种子条目，或以种子条目为
+    #    模板显示种子外的可路由模型。传入带入口的 catalog，让「仅 chat」被排除。
+    codex_models = (codex_catalog.build(catalog, client_version, _codex_visibility_rules())
+                    if client_version else [])
     return {
         "object": "list",
         "data": entries,
@@ -11320,6 +11328,105 @@ async def admin_model_routing(request: Request, x_api_key: Optional[str] = Heade
         "policy": _policy_status_view(),
         "note": _model_routing_note(),
     }
+
+
+def _codex_visibility_rules() -> dict:
+    store = key_policy_store
+    return store.codex_visibility() if store is not None else dict(CODEX_VISIBILITY_BASELINE)
+
+
+def _codex_visibility_row(model, catalog, client_version, rules) -> dict:
+    store = key_policy_store
+    rule, source = (store.codex_visibility_resolution(model) if store is not None
+                    else (CODEX_VISIBILITY_BASELINE.get(model), "config" if model in CODEX_VISIBILITY_BASELINE else None))
+    in_seed = model in codex_catalog._seed()
+    return {
+        "model": model,
+        # reason 与 /models 的 `models` 数组同一份判断，null = Codex 里看得到。
+        "reason": codex_catalog.exclusion_reason(model, catalog, client_version, rules),
+        "in_seed": in_seed,
+        "routable": model in catalog,
+        "entry_points": list(catalog.get(model) or ()),
+        "rule": rule,
+        "source": source,
+        # 种子外条目的上下文窗口、reasoning 档位等全取自模板，不是该模型自己的。
+        "inferred_metadata": bool(not in_seed and rule and rule.get("template")),
+    }
+
+
+@app.get("/admin/codex-models")
+async def admin_codex_models(request: Request, client_version: Optional[str] = None,
+                             x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：Codex 选择器里每个模型看得到与否、以及为什么。
+
+    行集合 = 可路由模型 ∪ 种子 ∪ 有规则的模型（Claude 除外 —— 它们永不进 Codex，
+    列出来只是噪音）。`client_version` 可选，按它判版本门槛。
+    """
+    _require_admin_access(request, x_api_key)
+    catalog = _collect_model_catalog()
+    rules = _codex_visibility_rules()
+    universe = (set(catalog) | set(codex_catalog._seed()) | set(rules))
+    models = sorted(m for m in universe
+                    if codex_catalog.exclusion_reason(m, catalog, None, rules) != "claude_excluded")
+    return {
+        "models": [_codex_visibility_row(m, catalog, client_version, rules) for m in models],
+        "templates": sorted(codex_catalog._seed()),
+        "reasons": list(codex_catalog.EXCLUSION_REASONS),
+        "client_version": client_version,
+        "policy": _policy_status_view(),
+    }
+
+
+@app.put("/admin/codex-models/{model}")
+async def admin_set_codex_model(model: str, request: Request,
+                                x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """设置一个模型的 Codex 可见性：`{"shown": bool, "template": slug|null}`。
+
+    运行时 overlay，即时生效。规则在写入前整条校验，非法则 400 且不落库。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Codex visibility storage is not configured."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be a JSON object"}})
+    try:
+        codex_catalog.validate_rule(model, payload)
+        await key_policy_store.set_codex_visibility(
+            model, shown=payload.get("shown"), template=payload.get("template"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_codex_visibility", "message": str(e)}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    catalog = _collect_model_catalog()
+    return {**_codex_visibility_row(model, catalog, None, _codex_visibility_rules()),
+            "policy": _policy_status_view()}
+
+
+@app.delete("/admin/codex-models/{model}")
+async def admin_clear_codex_model(model: str, request: Request,
+                                  x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """清除该模型的 overlay 规则，回到 config `codex_models` 基线（没声明则为种子默认）。幂等。"""
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Codex visibility storage is not configured."}})
+    try:
+        await key_policy_store.clear_codex_visibility(model)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    catalog = _collect_model_catalog()
+    return {**_codex_visibility_row(model, catalog, None, _codex_visibility_rules()),
+            "policy": _policy_status_view()}
 
 
 @app.put("/admin/model-routing/{model}")
