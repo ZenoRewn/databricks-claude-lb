@@ -67,3 +67,33 @@ def databricks_parameter_drops(body, *, adaptive_supported=False):
     if adaptive_supported and isinstance(thinking,dict) and thinking.get('type')=='adaptive' and 'budget_tokens' in thinking:
         fields.add('thinking.budget_tokens')
     return sorted(fields)
+
+
+# ---- Responses `reasoning.effort` 降级 -------------------------------------
+#
+# Codex 选择器里的档位来自种子或运维选的模板（`codex_catalog`），不一定是该模型
+# 真认的档位：grok-4.7 以 gpt-6.2-sol 为模板时会列出 `ultra`，上游回 400。按模型
+# 声明实测可用的档位，选了范围外的就落到**最近**的可用档（向下优先），而不是 400。
+# 只改写名单内的模型：没核验过的模型宁可让上游报错，也不替它猜。
+EFFORT_SCALE = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+# 2026-12-18 实测（/v1/responses，business seat）。
+RESPONSES_EFFORT_LEVELS = {
+    "grok-4.7": ("minimal", "low", "medium", "high", "xhigh", "max"),
+}
+
+
+def clamp_responses_effort(body):
+    """把超出模型可用档位的 effort 改成最近可用档。返回 (原值, 新值) 或 None。"""
+    allowed = RESPONSES_EFFORT_LEVELS.get(str(body.get("model") or "").lower())
+    reasoning = body.get("reasoning")
+    if not allowed or not isinstance(reasoning, dict):
+        return None
+    effort = reasoning.get("effort")
+    if not isinstance(effort, str) or effort in allowed or effort not in EFFORT_SCALE:
+        return None
+    rank = EFFORT_SCALE.index(effort)
+    below = [e for e in allowed if EFFORT_SCALE.index(e) < rank]
+    target = below[-1] if below else allowed[0]
+    reasoning["effort"] = target
+    return effort, target

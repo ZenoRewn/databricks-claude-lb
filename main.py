@@ -1,4 +1,4 @@
-from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops
+from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops, clamp_responses_effort
 from copilot_pricing import record_estimate as record_copilot_estimate, cost_view as copilot_cost_view, summarize_costs as copilot_cost_summary, get_metadata as copilot_pricing_metadata, PricingRefresh
 from copilot_pricing import estimate_history_reference
 from request_telemetry import (TELEMETRY, RequestTelemetryMiddleware, inference_call,
@@ -9925,6 +9925,13 @@ async def _route_openai_responses(body: dict, stream: bool, request_id: Optional
                 "removed_params": removed_sampling_fields,
             },
         )
+    # 选择器档位来自模板，可能超出模型实测可用范围（grok-4.7 不认 ultra）：降到
+    # 最近可用档而不是让上游 400。只作用于 effort_compat 名单内的模型。
+    clamped = clamp_responses_effort(body)
+    if clamped:
+        note_parameter_transforms({'reasoning_effort'})
+        logger.info(f"[Responses][{request_id or '-'}] reasoning.effort {clamped[0]} -> {clamped[1]} "
+                    f"for model={body.get('model')} (outside verified levels)")
     return await _route_openai(
         body, stream, "responses", request_id=request_id,
         disconnect_checker=disconnect_checker,
