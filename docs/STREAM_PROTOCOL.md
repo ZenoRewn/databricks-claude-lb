@@ -106,7 +106,10 @@ lowers them to plain function tools, for the Gemini bridge and for `RESPONSES_CO
 400 while gpt-* accept them: the tool table as an `additional_tools` **input item**; `namespace`
 tools; `custom` (freeform/grammar) tools such as code-mode `exec`; `agent_message` items;
 `tool_choice` with no tools; `detail: "original"` images; `content: null` on replayed reasoning
-items. Tools are flattened (`functions` members keep their name, other namespaces → `ns__name`,
+items; and — when a session switches from a bridged Gemini model to grok — reasoning items whose
+`encrypted_content` is the bridge's `lbchat1:` opaque (grok cannot decrypt it and answers a bare
+400 Bad Request; gpt-* ignore it). That field is stripped on the native path only; the bridge
+still unwraps it for Gemini. Tools are flattened (`functions` members keep their name, other namespaces → `ns__name`,
 custom → one `input` string), history items are rewritten to the same shapes, and function calls in
 the response (JSON and SSE) are restored exactly from the request's own tool table, so the App sees
 `custom_tool_call` / namespaced calls again. Non-tool SSE frames pass through byte-identical. Tool
