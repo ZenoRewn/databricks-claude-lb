@@ -558,6 +558,7 @@ Copilot 实时费用采用 GHCP token 价格表及适用上下文档位；未知
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `COPILOT_RESPONSES_ITEM_ID_MODE` | `off` | `off` 原样转发；`observe` 只观察；`stabilize` 稳定已绑定输出项的 ID |
+| `RESPONSES_COMPAT_MODELS` | `grok-4.7` | 逗号分隔的精确模型名单。名单内模型走原生 Responses，但请求先经 Codex App 兼容规范化（展平 additional_tools / namespace / custom 工具等），响应里的工具调用再还原。见 [流协议](STREAM_PROTOCOL.md#codex-app-request-compatibility) |
 | `RESPONSES_CHAT_BRIDGE_MODELS` | `gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon` | 逗号分隔、大小写不敏感的精确模型名单。名单内模型在 `/v1/responses` 上经 Responses→Chat 桥服务（Codex 用 Gemini 靠它）；空串关闭桥，同时 `/models` 不再宣传这些模型的 Responses 入口。见 [流协议](STREAM_PROTOCOL.md#responses--chat-bridge) |
 | `COPILOT_RESPONSES_ITEM_ID_MODELS` | 空 | 逗号分隔的精确模型 allowlist；空值不启用任何模型，不支持通配符或前缀匹配 |
 | `COPILOT_STRIP_INPUT_ITEM_IDS` | `true` | 既有的下一轮 input ID 剥离；`stabilize` 要求它保持启用，否则拒绝启动 |

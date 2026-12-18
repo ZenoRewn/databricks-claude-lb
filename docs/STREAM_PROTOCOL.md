@@ -98,6 +98,22 @@ or JSON back into Responses. Responses carry `X-LB-Protocol-Bridge: responses-to
 Pinned by `tests/test_responses_chat_bridge.py` against real captured streams in
 `tests/fixtures/gemini_chat_sse/` (billing detail `copilot_usage` stripped).
 
+## Codex App request compatibility
+
+Codex Desktop (app-server 0.179) sends OpenAI-only Responses extensions. `codex_request_compat.py`
+lowers them to plain function tools, for the Gemini bridge and for `RESPONSES_COMPAT_MODELS`
+(default `grok-4.7`, native Responses). Measured 2026-12-18 on GHCP grok-4.7, each of these is a
+400 while gpt-* accept them: the tool table as an `additional_tools` **input item**; `namespace`
+tools; `custom` (freeform/grammar) tools such as code-mode `exec`; `agent_message` items;
+`tool_choice` with no tools; `detail: "original"` images; `content: null` on replayed reasoning
+items. Tools are flattened (`functions` members keep their name, other namespaces → `ns__name`,
+custom → one `input` string), history items are rewritten to the same shapes, and function calls in
+the response (JSON and SSE) are restored exactly from the request's own tool table, so the App sees
+`custom_tool_call` / namespaced calls again. Non-tool SSE frames pass through byte-identical. Tool
+results with no matching call (truncated history) become user text on the chat bridge — Gemini
+rejects an orphan `tool` message. Acceptance is the App's own bundled binary
+(`ChatGPT.app/.../codex-cli/bin/codex`), not a standalone CLI.
+
 ## Explicit operational resource policy
 
 Environment variables are parsed at startup/import:
