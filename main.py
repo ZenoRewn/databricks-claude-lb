@@ -11395,6 +11395,12 @@ async def admin_set_codex_model(model: str, request: Request,
         raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail={"error": {"message": "Body must be a JSON object"}})
+    entry_points = _collect_model_catalog().get(model)
+    if entry_points and RESPONSES_ENTRY_POINT not in entry_points:
+        # 这条规则永远不会生效：Codex 只走 Responses。落库只会留下一条看着像配好了的死规则。
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_codex_visibility",
+            "message": f"{model} has no verified /v1/responses entry point, so Codex cannot use it."}})
     try:
         codex_catalog.validate_rule(model, payload)
         await key_policy_store.set_codex_visibility(
