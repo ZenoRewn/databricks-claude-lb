@@ -6,6 +6,7 @@ Author: Zeno Ren
 
 | 日期 | 范围 | 入口 |
 |---|---|---|
+| 2026-12-18 | **AKS 发布** `25c7a68`：Responses→Chat 桥让 Codex 可用 Gemini 4（三个模型进 Codex 目录，元数据取上游真实值）；grok-4.7 `ultra` 自动降到 `max`。新增运行模块，协调器同步重建；独立评审抓到首帧前断开漏 lease 等 3 项，已修 | [发布回执](2026-12-18-gemini-responses-bridge/REPORT.md) |
 | 2026-12-18 | **AKS 发布** `c2e7c93`：Grok/Gemini 目录按实测修正（下线 3 个、新增 Gemini 4 三个 chat-only；ZenoRewn 快照过期重新 discover，icloud 放行 Gemini 4）；新增「Codex 模型」子页与 `/admin/codex-models`，可隐藏种子条目或以模板显示种子外模型。首次提交排空超时回滚；`25dca66` 上线核验发现无 Responses 入口的规则能以 200 落库，`c2e7c93` 改为 400 | [发布回执](2026-12-18-codex-model-visibility/REPORT.md) |
 | 2026-12-17 | **AKS 发布** `8f504cc`：新增 `/v1/images/generations` 与 `/v1/images/edits`（GHCP `gpt-image-2.5-flare`，Azure 通过 `image_deployments` 显式开启，与对话模型候选集不相交）；能力发现收录 `type: image`；icloud 的 `allowed_models` 追加该模型；费用报未知 | [接入与发布回执](2026-12-17-images-api/REPORT.md) |
 | 2026-12-12 | **AKS 发布** `aa068ca`：Codex 慢上传 408 —— body 读取改为「停滞 60s + 总上限 600s」，接受 zstd 请求体（新增 `zstandard`），客户端开启 `enable_request_compression` | [修复与发布回执](2026-12-12-body-upload-timeout/REPORT.md) |
