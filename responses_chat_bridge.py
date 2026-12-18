@@ -42,7 +42,7 @@ EFFORT_LEVELS = {
 _EFFORT_SCALE = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 
 NAMESPACE_SEPARATOR = '__'
-_OPAQUE_PREFIX = 'lbchat1:'
+_OPAQUE_PREFIX = codex_request_compat.BRIDGE_OPAQUE_PREFIX
 # Responses 请求里 chat 没有对应物、且对语义无影响的字段：不转发。
 _IGNORED_FIELDS = frozenset({
     'model', 'input', 'instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning',
@@ -245,7 +245,7 @@ def responses_to_chat(body: dict) -> tuple:
     # Codex App 的 additional_tools / agent_message / custom_tool_call 等先降成普通形状；
     # 桥自己的工具表与历史翻译只需理解 function 与 namespace。
     try:
-        body, compat_ctx = codex_request_compat.normalize(body)
+        body, compat_ctx = codex_request_compat.normalize(body, keep_bridge_opaque=True)
     except codex_request_compat.CompatError as e:
         raise BridgeError(str(e)) from e
     ctx = BridgeContext.from_request(body)

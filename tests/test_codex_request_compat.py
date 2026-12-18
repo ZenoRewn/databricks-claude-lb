@@ -287,3 +287,23 @@ class OrphanOrderingTests(unittest.TestCase):
             {'type': 'function_call_output', 'call_id': 'gone', 'output': 'stale'},
             {'type': 'function_call_output', 'call_id': 'a', 'output': 'ok'}]})
         self.assertEqual([m['role'] for m in chat['messages']], ['assistant', 'tool', 'user'])
+
+
+class ForeignReasoningTests(unittest.TestCase):
+    """2026-12-18 生产：Codex App 会话先用 gemini-4-carbon、再切到 grok-4.7。历史里那条
+    reasoning 项的 encrypted_content 是 Gemini 桥包的 `lbchat1:` opaque，grok 原生 Responses
+    解不开就 400 Bad Request；删掉 encrypted_content 即 200。gpt-* 对同一历史 200（它们静默忽略），
+    所以只在规范化层处理。"""
+
+    def test_bridge_minted_encrypted_content_is_stripped(self):
+        opaque = bridge.wrap_opaque('GEMINI-OPAQUE')
+        body, _ = compat.normalize({'model': 'grok-4.7', 'input': [
+            {'type': 'reasoning', 'id': 'rs', 'summary': [], 'encrypted_content': opaque},
+            {'type': 'message', 'role': 'user', 'content': 'hi'}]})
+        self.assertNotIn('encrypted_content', body['input'][0])
+        self.assertEqual(body['input'][0]['type'], 'reasoning')
+
+    def test_native_encrypted_content_is_kept(self):
+        body, _ = compat.normalize({'model': 'grok-4.7', 'input': [
+            {'type': 'reasoning', 'summary': [], 'encrypted_content': 'gAAAAnative'}]})
+        self.assertEqual(body['input'][0]['encrypted_content'], 'gAAAAnative')

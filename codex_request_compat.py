@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from typing import AsyncIterator
 
 NAMESPACE_SEPARATOR = '__'
+# responses_chat_bridge 包 reasoning_opaque 用的前缀（那边 import 本模块，这里不能反向 import）。
+BRIDGE_OPAQUE_PREFIX = 'lbchat1:'
 DEFAULT_NAMESPACE = 'functions'
 HOSTED_TOOL_TYPES = frozenset({'web_search', 'web_search_preview', 'file_search', 'code_interpreter',
                                'image_generation', 'computer_use_preview', 'local_shell', 'mcp',
@@ -135,7 +137,7 @@ def _downgrade_image_detail(parts):
                 part['detail'] = 'high'
 
 
-def normalize(body: dict) -> tuple:
+def normalize(body: dict, *, keep_bridge_opaque: bool = False) -> tuple:
     """返回 (新 body, CompatContext)。不修改入参。"""
     if not isinstance(body, dict):
         raise CompatError('body must be an object')
@@ -161,6 +163,13 @@ def normalize(body: dict) -> tuple:
             if kind == 'reasoning' and 'content' in item and item['content'] is None:
                 # App 把上一轮的 reasoning 回放成 `content: null`；grok 实测 400。
                 item = {k: v for k, v in item.items() if k != 'content'}
+            if (kind == 'reasoning' and isinstance(item.get('encrypted_content'), str)
+                    and item['encrypted_content'].startswith(BRIDGE_OPAQUE_PREFIX)):
+                # 会话中途从 Gemini（桥）切到原生 Responses 模型时，历史里带着桥包的 opaque。
+                # grok 解不开就 400；gpt 静默忽略。桥自己在 responses_to_chat 里会解开它，
+                # 所以这里只对原生 Responses 路径生效（见 normalize 的 keep_bridge_opaque）。
+                if not keep_bridge_opaque:
+                    item = {k: v for k, v in item.items() if k != 'encrypted_content'}
             if isinstance(kind, str) and kind.endswith('_call') and kind[:-5] in HOSTED_HISTORY_TYPES:
                 # 托管工具已从工具表丢弃，它们留在历史里的调用项上游同样不认。
                 continue
