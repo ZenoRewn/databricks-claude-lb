@@ -76,6 +76,9 @@ VERIFIED_UNAVAILABLE = (
     'gemini-2.5-pro', 'gemini-2.5-flash',
     'gpt-5.6-cyber',
     'gpt-5-mini', 'gpt-5.4-mini', 'gpt-5.5',
+    # 2026-12-18: upstream answers 400 `model_deprecated` («has been deprecated
+    # and is no longer available») on both entry points.
+    'grok-4.6', 'gemini-3.8-flash', 'gemini-4-argon',
 )
 
 
@@ -93,16 +96,17 @@ class CatalogMatchesProbedRealityTests(unittest.TestCase):
             'gpt-6.1-sol': (RESPONSES,),
             'grok-4.7': (RESPONSES,),
             'mai-code-1.1-flash': (RESPONSES,),
-            'gemini-3.8-flash': (CHAT,),
             # 2026-10-26 probes. Upstream declares /responses for all four and
             # answers 400 `unsupported_api_for_model` on chat, so neither id
             # may carry CHAT.
             'gpt-6.1-terra': (RESPONSES,),
             'gpt-6-astra': (RESPONSES,),
             'gpt-5.4-nano': (RESPONSES,),
-            'grok-4.6': (RESPONSES,),
-            # The mirror image: 400 on /v1/responses, 200 on chat.
-            'gemini-4-argon': (CHAT,),
+            # 2026-12-18 probes (business seat): 400 «does not support
+            # Responses API» on /v1/responses, 200 on chat, streaming included.
+            'gemini-4-carbon': (CHAT,),
+            'gemini-4-hydrogen': (CHAT,),
+            'gemini-4-neon': (CHAT,),
         }
         for model, endpoints in expected.items():
             with self.subTest(model=model):
@@ -199,7 +203,7 @@ class DiscoveredCapabilityKeepsVerifiedEntryPointsTests(unittest.IsolatedAsyncio
         self.store = key_policy.KeyPolicyStore(None)
         await self.store.start()
         await self.store.set_account_capability(
-            'gh-biz', ('gpt-6.1-terra', 'gpt-6.1-sol', 'gemini-4-argon', 'kimi-k3'))
+            'gh-biz', ('gpt-6.1-terra', 'gpt-6.1-sol', 'gemini-4-neon', 'kimi-k3'))
         patcher = patch.object(main, 'key_policy_store', self.store)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -213,7 +217,7 @@ class DiscoveredCapabilityKeepsVerifiedEntryPointsTests(unittest.IsolatedAsyncio
         catalog = self._catalog()
         self.assertEqual(catalog['gpt-6.1-terra'], (RESPONSES,))
         self.assertEqual(catalog['gpt-6.1-sol'], (RESPONSES,))
-        self.assertEqual(catalog['gemini-4-argon'], (CHAT,))
+        self.assertEqual(catalog['gemini-4-neon'], (CHAT,))
 
     async def test_a_discovered_model_outside_the_verified_table_claims_nothing(self):
         self.assertEqual(self._catalog()['kimi-k3'], ())

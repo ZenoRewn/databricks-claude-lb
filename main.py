@@ -431,7 +431,7 @@ COPILOT_IMAGE_MODELS = {
 # enterprise seat 也宣传成能服务它们。
 #
 # 入口差异是实测出来的，不是推断：仅 Responses 的模型在 /chat/completions 上报
-# "not accessible via the /chat/completions endpoint"，gemini-3.8-flash 在
+# "not accessible via the /chat/completions endpoint"，gemini 系列在
 # /responses 上报 "does not support Responses API"。客户端选错入口就是 400。
 OPENAI_COMPAT_DEFAULT_MODELS = {
     # 仅 Responses API
@@ -455,7 +455,6 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     # 2026-12-12 实测：business seat（zenoren-icloud）/v1/responses completed（含
     # reasoning effort xhigh），/chat/completions 回 400 unsupported_api_for_model。
     "gpt-6.3-astra":      (RESPONSES_ENTRY_POINT,),
-    "grok-4.6":           (RESPONSES_ENTRY_POINT,),
     "grok-4.7":           (RESPONSES_ENTRY_POINT,),
     "mai-code-1.1-flash": (RESPONSES_ENTRY_POINT,),
     # 两个入口都实测可用
@@ -465,8 +464,13 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     "gpt-4.1-2025-04-14": (CHAT_ENTRY_POINT,),
     "gpt-4o":             (CHAT_ENTRY_POINT,),
     "gpt-4o-mini":        (CHAT_ENTRY_POINT,),
-    "gemini-3.8-flash":   (CHAT_ENTRY_POINT,),
-    "gemini-4-argon":     (CHAT_ENTRY_POINT,),
+    # 2026-12-18 实测（business seat）：/v1/responses 回 400 «does not support
+    # Responses API»，chat 200（含流式）。同日 grok-4.6 / gemini-3.8-flash /
+    # gemini-4-argon 两个入口都回 400 model_deprecated，已移出本表（价目保留，
+    # 用于给历史用量计价）。
+    "gemini-4-carbon":    (CHAT_ENTRY_POINT,),
+    "gemini-4-hydrogen":  (CHAT_ENTRY_POINT,),
+    "gemini-4-neon":      (CHAT_ENTRY_POINT,),
 }
 # 2026-10-26 重新核验的结果都在 tests/test_model_catalog.py 里，包括两条**有意
 # 不收录**：`gpt-5.6-sol-fast` 与 `mai-code-2-flash` 实测可用但官方价目页没有它们
