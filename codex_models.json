@@ -1660,13 +1660,13 @@
       "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",
-      "apply_patch_tool_type": "function",
+      "apply_patch_tool_type": "freeform",
       "web_search_tool_type": "text_and_image",
       "input_modalities": [
         "text",
         "image"
       ],
-      "supports_image_detail_original": false,
+      "supports_image_detail_original": true,
       "truncation_policy": {
         "mode": "tokens",
         "limit": 10000
@@ -1768,7 +1768,7 @@
         "self_serve_business_usage_based",
         "team"
       ],
-      "supports_search_tool": false,
+      "supports_search_tool": true,
       "supports_experimental_context": false,
       "default_service_tier": null,
       "service_tiers": [],
@@ -1781,13 +1781,13 @@
       "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",
-      "apply_patch_tool_type": "function",
+      "apply_patch_tool_type": "freeform",
       "web_search_tool_type": "text_and_image",
       "input_modalities": [
         "text",
         "image"
       ],
-      "supports_image_detail_original": false,
+      "supports_image_detail_original": true,
       "truncation_policy": {
         "mode": "tokens",
         "limit": 10000
@@ -1893,7 +1893,7 @@
         "self_serve_business_usage_based",
         "team"
       ],
-      "supports_search_tool": false,
+      "supports_search_tool": true,
       "supports_experimental_context": false,
       "default_service_tier": null,
       "service_tiers": [],
@@ -1906,13 +1906,13 @@
       "prefer_websockets": true,
       "support_verbosity": true,
       "default_verbosity": "low",
-      "apply_patch_tool_type": "function",
+      "apply_patch_tool_type": "freeform",
       "web_search_tool_type": "text_and_image",
       "input_modalities": [
         "text",
         "image"
       ],
-      "supports_image_detail_original": false,
+      "supports_image_detail_original": true,
       "truncation_policy": {
         "mode": "tokens",
         "limit": 10000
@@ -2018,7 +2018,7 @@
         "self_serve_business_usage_based",
         "team"
       ],
-      "supports_search_tool": false,
+      "supports_search_tool": true,
       "supports_experimental_context": false,
       "default_service_tier": null,
       "service_tiers": [],
