@@ -32,3 +32,11 @@ Gemini chat 入口：工具调用、并行工具调用、tool 结果里的图片
 - 尚未在 Codex App 图形界面里实际选用 Gemini 跑一轮（CLI 与 App 工具表已验证）。
 - `apply_patch` 未覆盖：当前 Codex 版本走 code mode，不发该工具。
 - Gemini 4 仅 zenoren-icloud 一个账户服务，无冗余。
+
+## 追加：`0ec8dd2` 修复 Codex Desktop 看不到任何网关模型（PR #99）
+
+上线后用户反馈 Codex App 里没有 Gemini，原本能看到的 grok-4.7 也消失了。Codex Desktop（app-server 0.179）日志：`failed to decode models response: Data at line 1 column 689444`，位置正是 `gemini-4-carbon` 条目末尾。**解析失败时 App 丢弃整份目录、回落旧缓存**，所以所有网关新增模型一起消失；独立 CLI 0.154 能解析，因此 CLI 验收没有暴露。
+
+根因是种子里为 Gemini 改的非安全字段（`apply_patch_tool_type: function` 等）。恢复模板值，并用测试钉住「Gemini 条目只改元数据类字段、键集合与模板一致」。用 App 自带的 codex 0.179 二进制本地 A/B 复现与验证；生产 `0ec8dd2`（镜像 `sha256:a0ec370205ce887354e3f473f9577bc5d0e43adcd9435aad8f3324b6f9bc1aa6`，发布 `lb-geminiseed-0ec8dd2` succeeded）再次用该二进制核验，14 个模型全部可见。
+
+**教训：Codex 目录变更必须用 App 自带的 codex 二进制做解析验收，不能只用独立 CLI。**
