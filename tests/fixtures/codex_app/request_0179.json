@@ -1,0 +1,350 @@
+{
+ "model": "grok-4.7",
+ "stream": true,
+ "store": false,
+ "instructions": "You are Codex.",
+ "tool_choice": "auto",
+ "parallel_tool_calls": true,
+ "reasoning": {
+  "effort": "low",
+  "summary": "none"
+ },
+ "include": [
+  "reasoning.encrypted_content"
+ ],
+ "prompt_cache_key": "k",
+ "input": [
+  {
+   "type": "additional_tools",
+   "id": "at_01a287e5-658d-73c1-bd92-8ea3d026ff2f",
+   "role": "developer",
+   "tools": [
+    {
+     "type": "namespace",
+     "name": "functions",
+     "description": "",
+     "tools": [
+      {
+       "type": "custom",
+       "name": "exec",
+       "description": "Run JavaScript code to orchestrate/compose tool calls\n- Evaluates the provided JavaScript code in a fresh V8 isolate as an async module.\n- All nested tools are available on the global `tools` object, ",
+       "format": {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: /.+/"
+       }
+      },
+      {
+       "type": "function",
+       "name": "wait",
+       "description": "Waits on a yielded `exec` cell and returns new output or completion.\n- Use `wait` only after `exec` returns `Script running with cell ID ...`.\n- `cell_id` identifies the running `exec` cell to resume.",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "cell_id": {
+          "type": "string",
+          "description": "Identifier of the running exec cell."
+         },
+         "max_tokens": {
+          "type": "number",
+          "description": "Output token budget for this wait call. Defaults to 10000 tokens."
+         },
+         "terminate": {
+          "type": "boolean",
+          "description": "True stops the running exec cell; false or omitted waits for output."
+         },
+         "yield_time_ms": {
+          "type": "number",
+          "description": "Wait before yielding more output. Defaults to 10000 ms."
+         }
+        },
+        "required": [
+         "cell_id"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "type": "function",
+       "name": "request_user_input_async",
+       "description": "Ask the user one or more questions during ongoing work. Use this tool only to request missing information, preferences, constraints, clarification, or approval. The tool returns immediately without en",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "questions": {
+          "type": "array",
+          "description": "One or more self-contained questions to present together, in display order.",
+          "items": {
+           "type": "object",
+           "properties": {
+            "options": {
+             "type": "array",
+             "description": "Suggested answers, in display order. Put the recommended answer first; the first option is preselected by default. The user can select one option or enter a free-text answer. Do not include an Other option or a free-text placeholder; the UI provides free-text input automatically. Omit options for a free-text-only question.",
+             "items": {
+              "type": "string"
+             },
+             "minItems": 1
+            },
+            "title": {
+             "type": "string",
+             "description": "The complete question shown to the user, including any context needed to answer it."
+            }
+           },
+           "required": [
+            "title"
+           ],
+           "additionalProperties": false
+          },
+          "minItems": 1
+         }
+        },
+        "required": [
+         "questions"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "type": "function",
+       "name": "send_message_to_user_async",
+       "description": "Send a concise message that needs the user's attention during ongoing work. The tool returns immediately without ending the turn or waiting for a reply; any reply arrives asynchronously as a new user ",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "message": {
+          "type": "string",
+          "description": "The concise question or update to send to the user."
+         }
+        },
+        "required": [
+         "message"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    },
+    {
+     "type": "namespace",
+     "name": "clock",
+     "description": "Tools for reading and waiting on time.",
+     "tools": [
+      {
+       "type": "function",
+       "name": "sleep",
+       "description": "Pause execution for a specified duration. The sleep ends early when new input arrives for the active turn. Returns the elapsed wall-clock time.",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "duration_ms": {
+          "type": "number",
+          "description": "How long to sleep in milliseconds. Must be between 1 and 43200000."
+         }
+        },
+        "required": [
+         "duration_ms"
+        ],
+        "additionalProperties": false
+       }
+      }
+     ]
+    },
+    {
+     "type": "namespace",
+     "name": "mcp__cua_repl",
+     "description": "UI automation through cua_repl using the initialized cua API.",
+     "tools": [
+      {
+       "type": "function",
+       "name": "js",
+       "description": "Control native apps or browsers on the user’s computer by reading or operating UI. Prefer purpose-built skills, connectors, APIs, or CLIs when available.\n\nOn the first invocation of `cua_repl`, or aft",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string",
+          "description": "JavaScript to execute using the initialized cua_repl runtime."
+         },
+         "timeout_ms": {
+          "type": "integer",
+          "description": "Optional execution timeout in milliseconds. Defaults to 30000 (30 seconds) when omitted."
+         },
+         "title": {
+          "type": "string",
+          "description": "Short user-facing description of what this code block is doing. Prefer a few words in present-progressive form, such as 'Checking the mobile layout' or 'Comparing prices', over imperative or past-tense titles."
+         }
+        },
+        "required": [
+         "code"
+        ],
+        "additionalProperties": false
+       }
+      },
+      {
+       "type": "function",
+       "name": "js_reset",
+       "description": "Reset the persistent cua_repl JavaScript session. All JavaScript bindings are discarded. The next cua_repl.js call initializes a fresh runtime for the enabled surfaces. This does not close browser tab",
+       "strict": false,
+       "parameters": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_01a287e5-658d-73c1-bd92-8eb2307690c1",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<redacted 0>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_01a287e5-658d-73c1-bd92-8eca2e1b5acd",
+   "role": "developer",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<redacted 0>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 1>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 2>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 3>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 4>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 5>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_01a287e5-6606-7621-a28c-be9e66659e62",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<redacted 0>"
+    },
+    {
+     "type": "input_text",
+     "text": "<redacted 1>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_01a287e5-6608-70f0-9f31-15a93290a114",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<redacted 0>"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "id": "msg_01a287e5-9d1c-7382-a501-b3843a04b2e3",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "<redacted 0>"
+    }
+   ]
+  },
+  {
+   "type": "agent_message",
+   "author": "/root",
+   "recipient": "/root/qa",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Message Type: NEW_TASK\nPayload:\n"
+    },
+    {
+     "type": "encrypted_content",
+     "encrypted_content": "UlQCpmd2ZXJzaW9u"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "role": "assistant",
+   "phase": "commentary",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "Checking."
+    }
+   ]
+  },
+  {
+   "type": "custom_tool_call",
+   "call_id": "call_x",
+   "name": "exec",
+   "input": "text(1)",
+   "status": "completed"
+  },
+  {
+   "type": "custom_tool_call_output",
+   "call_id": "call_x",
+   "name": "exec",
+   "output": [
+    {
+     "type": "input_text",
+     "text": "Script completed"
+    }
+   ]
+  },
+  {
+   "type": "function_call",
+   "call_id": "call_y",
+   "name": "sleep",
+   "namespace": "clock",
+   "arguments": "{\"ms\":1}",
+   "status": "completed"
+  },
+  {
+   "type": "function_call_output",
+   "call_id": "call_y",
+   "output": "ok"
+  },
+  {
+   "type": "message",
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "Say OK"
+    }
+   ]
+  }
+ ]
+}

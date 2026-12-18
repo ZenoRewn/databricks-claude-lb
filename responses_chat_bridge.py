@@ -29,6 +29,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional
 
+import codex_request_compat
+
 # 2026-12-18 实测可用（GHCP business seat），档位取自上游 /models 的
 # capabilities.supports.reasoning_effort。
 DEFAULT_MODELS = frozenset({'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-neon'})
@@ -240,7 +242,16 @@ def responses_to_chat(body: dict) -> tuple:
     for name in _REJECTED_FIELDS:
         if body.get(name) not in (None, False):
             raise BridgeError(f'{name} is not supported for this model')
+    # Codex App 的 additional_tools / agent_message / custom_tool_call 等先降成普通形状；
+    # 桥自己的工具表与历史翻译只需理解 function 与 namespace。
+    try:
+        body, compat_ctx = codex_request_compat.normalize(body)
+    except codex_request_compat.CompatError as e:
+        raise BridgeError(str(e)) from e
     ctx = BridgeContext.from_request(body)
+    # 规范化之后工具都是 function，原始身份（custom / namespace）以 compat 的表为准。
+    ctx.tool_map.update(compat_ctx.tool_map)
+    ctx.dropped_tools = list(compat_ctx.dropped_tools)
     model = ctx.model
     chat: dict = {'model': model}
 
@@ -301,6 +312,12 @@ def _map_tool_choice(choice):
 def _append_items(items, messages):
     pending_opaque = None
     current = None   # 正在累积 tool_calls 的 assistant 消息
+    seen_calls = set()
+    deferred = []   # 孤儿 tool 结果，等当前 tool 批次结束再输出
+
+    def emit_deferred():
+        while deferred:
+            messages.append(deferred.pop(0))
 
     def flush():
         nonlocal current
@@ -320,6 +337,8 @@ def _append_items(items, messages):
         if not isinstance(item, dict):
             raise BridgeError('input items must be objects')
         kind = item.get('type') or ('message' if 'role' in item else None)
+        if kind not in ('function_call_output', 'custom_tool_call_output'):
+            emit_deferred()
         if kind == 'message':
             role = item.get('role')
             if role not in ('user', 'system', 'developer', 'assistant'):
@@ -354,6 +373,7 @@ def _append_items(items, messages):
             call_id = item.get('call_id')
             if not isinstance(call_id, str) or not call_id:
                 raise BridgeError(f'{kind} without call_id')
+            seen_calls.add(call_id)
             msg.setdefault('tool_calls', []).append({
                 'id': call_id, 'type': 'function',
                 'function': {'name': _chat_name_for_call(item), 'arguments': args}})
@@ -362,10 +382,20 @@ def _append_items(items, messages):
             call_id = item.get('call_id')
             if not isinstance(call_id, str) or not call_id:
                 raise BridgeError(f'{kind} without call_id')
+            if call_id not in seen_calls:
+                # 被截断 / 压缩过的历史里，结果可能没有对应的调用。Gemini 对这种 tool 消息回 400
+                # «Tool name is required»，所以降成普通文本，内容不丢；延后到当前 tool 批次之后，
+                # 不能插在 tool_calls 与其 tool 消息中间。
+                output = _tool_output(item.get('output'))
+                text = output if isinstance(output, str) else ''.join(
+                    p.get('text', '') for p in output if p.get('type') == 'text')
+                deferred.append({'role': 'user', 'content': f'[tool output for {call_id}]\n{text}'})
+                continue
             messages.append({'role': 'tool', 'tool_call_id': call_id,
                              'content': _tool_output(item.get('output'))})
         else:
             raise BridgeError(f'unsupported input item type: {kind!r}')
+    emit_deferred()
 
 
 # ---- response --------------------------------------------------------------

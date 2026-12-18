@@ -50,6 +50,7 @@ from responses_item_identity import ResponsesItemIdentity, IdentityNormalization
 import h2_graceful_drain
 import codex_catalog
 import responses_chat_bridge
+import codex_request_compat
 h2_graceful_drain.install()
 """
 Databricks Claude Load Balancer Proxy for Claude Code
@@ -10007,10 +10008,58 @@ async def _route_openai_responses(body: dict, stream: bool, request_id: Optional
         note_parameter_transforms({'reasoning_effort'})
         logger.info(f"[Responses][{request_id or '-'}] reasoning.effort {clamped[0]} -> {clamped[1]} "
                     f"for model={body.get('model')} (outside verified levels)")
+    if codex_request_compat.needs_compat(body.get("model")):
+        return await _route_responses_compat(body, stream, request_id=request_id,
+                                             disconnect_checker=disconnect_checker)
     return await _route_openai(
         body, stream, "responses", request_id=request_id,
         disconnect_checker=disconnect_checker,
     )
+
+
+async def _route_responses_compat(body: dict, stream: bool, request_id: Optional[str] = None,
+                                  disconnect_checker=None):
+    """原生 Responses，但先把 Codex App 的 OpenAI 专属扩展降成普通 function 工具。
+
+    2026-12-18 实测 grok-4.7 对 additional_tools / namespace / custom 工具 / agent_message /
+    无工具的 tool_choice 每一项都回 400。返回的函数调用按请求自己的工具表还原，App 才认得。
+    """
+    try:
+        normalized, ctx = codex_request_compat.normalize(body)
+    except codex_request_compat.CompatError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_for_model", "type": "invalid_request_error",
+            "message": f"{body.get('model')} does not support this request shape: {e}"}}) from e
+    if normalized != body:
+        note_parameter_transforms({'tools'})
+    if ctx.dropped_tools:
+        note_parameter_drops({'tools'})
+    logger.info(f"[Responses compat][{request_id or '-'}] model={body.get('model')} "
+                f"tools={len(normalized.get('tools') or [])} dropped_hosted_tools={ctx.dropped_tools or '-'}")
+    upstream = await _route_openai(normalized, stream, "responses", request_id=request_id,
+                                   disconnect_checker=disconnect_checker)
+    if not codex_request_compat.needs_restore(ctx):
+        return upstream
+    if isinstance(upstream, JSONResponse):
+        payload = codex_request_compat.restore_response(json.loads(upstream.body.decode("utf-8")), ctx)
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "content-type")}
+        return JSONResponse(payload, status_code=upstream.status_code, headers=headers)
+    if isinstance(upstream, StreamingResponse):
+        source = upstream.body_iterator
+
+        async def raw():
+            async for chunk in source:
+                yield chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+
+        async def release_upstream():
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await _finish_cleanup(close())
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "content-type")}
+        return _LifecycleStreamingResponse(
+            _LifecycleAsyncIterator(codex_request_compat.restore_responses_sse(raw(), ctx), release_upstream),
+            status_code=upstream.status_code, media_type="text/event-stream", headers=headers)
+    return upstream
 
 
 def _verify_optional_models_auth(request: Request, x_api_key: Optional[str] = None):
