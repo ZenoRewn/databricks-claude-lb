@@ -4,7 +4,7 @@ Author: Zeno Ren
 
 ## 当前运行版本
 
-最近一次已记录的 AKS 发布：**2026-12-17，应用源码 `8f504cc`**：新增 `/v1/images/*`（GHCP `gpt-image-2.5-flare`；Azure 通过 `image_deployments` 显式开启）。前一次 `aa068ca` 设置的 `REQUEST_BODY_*` env 保持不变。见 [本次回执](reviews/2026-12-17-images-api/REPORT.md)。
+最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `c2e7c93`**：Grok/Gemini 目录修正，新增「Codex 模型」可见性子页与 `/admin/codex-models`（新表 `codex_model_visibility` 惰性建立，无迁移）。`REQUEST_BODY_*` 与 identity 名单 env 保持不变。见 [本次回执](reviews/2026-12-18-codex-model-visibility/REPORT.md)。
 
 上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
