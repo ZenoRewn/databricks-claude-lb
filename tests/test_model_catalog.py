@@ -79,6 +79,9 @@ VERIFIED_UNAVAILABLE = (
     # 2026-12-18: upstream answers 400 `model_deprecated` («has been deprecated
     # and is no longer available») on both entry points.
     'grok-4.6', 'gemini-3.8-flash', 'gemini-4-argon',
+    # 2026-12-22: gone from both accounts' discovered capability and from
+    # GitHub's pricing page.
+    'mai-code-1.1-flash',
 )
 
 
@@ -95,7 +98,6 @@ class CatalogMatchesProbedRealityTests(unittest.TestCase):
             'gpt-6-sol': (RESPONSES,),
             'gpt-6.1-sol': (RESPONSES,),
             'grok-4.7': (RESPONSES,),
-            'mai-code-1.1-flash': (RESPONSES,),
             # 2026-10-26 probes. Upstream declares /responses for all four and
             # answers 400 `unsupported_api_for_model` on chat, so neither id
             # may carry CHAT.
@@ -293,7 +295,7 @@ class CatalogPricingTests(unittest.TestCase):
                 self.assertIsNotNone(main.get_model_pricing(model))
 
     def test_copilot_only_models_need_no_generic_api_price(self):
-        for model in ('grok-4.7', 'mai-code-1.1-flash', 'gpt-6-sol'):
+        for model in ('grok-4.7', 'mai-code-2', 'gpt-6-sol'):
             with self.subTest(model=model):
                 self.assertIsNotNone(copilot_pricing.get_pricing(model))
 

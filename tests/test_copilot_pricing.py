@@ -26,7 +26,10 @@ class CopilotPricingTests(unittest.TestCase):
                               # 2026-11-18 的官方页不再列出这两个。
                               'claude-opus-5', 'gpt-5.6-terra',
                               # 2026-12-12 的官方页不再列出它。
-                              'claude-opus-4.8-fast'}
+                              'claude-opus-4.8-fast',
+                              # 2026-12-22 的官方页不再列出它们。
+                              'claude-fable-5', 'gemini-3.8-flash', 'mai-code-1.1-flash',
+                              'grok-4.6', 'kimi-k3'}
 
     def test_all_observed_official_rows_match(self):
         snapshot=json.loads((Path(__file__).parent/'fixtures/copilot-pricing-20260921.json').read_text())
@@ -57,7 +60,7 @@ class CopilotPricingTests(unittest.TestCase):
         self.assertIsNone(pricing.get_pricing('claude-opus-4.8-fast'))  # 2026-12-12 起不再列出
 
     def test_tier_boundary_uses_total_input_of_one_request(self):
-        for model,threshold in [('gpt-5.6-luna',200000),('gpt-5.6-sol',272000),('gpt-6-astra',272000),('grok-4.6',200000)]:
+        for model,threshold in [('gpt-5.6-luna',200000),('gpt-5.6-sol',272000),('gpt-6-astra',272000),('grok-4.7',200000)]:
             with self.subTest(model=model):
                 self.assertEqual(pricing.get_pricing(model,threshold)['tier'],'default')
                 self.assertEqual(pricing.get_pricing(model,threshold+1)['tier'],'long_context')
@@ -69,8 +72,9 @@ class CopilotPricingTests(unittest.TestCase):
         self.assertIsNone(pricing.estimate_request('gpt-5.6-luna',100,10,80,80))
 
     def test_expired_promotional_rates_are_unknown(self):
-        self.assertIsNotNone(pricing.get_pricing('gemini-3.8-flash',at=date(2026,12,31)))
-        self.assertIsNone(pricing.get_pricing('gemini-3.8-flash',at=date(2027,1,1)))
+        # gemini-3.8-flash 的促销 2026-12-22 随型号一起下架；mai-code-2 是现存的促销价。
+        self.assertIsNotNone(pricing.get_pricing('mai-code-2',at=date(2027,5,16)))
+        self.assertIsNone(pricing.get_pricing('mai-code-2',at=date(2027,5,17)))
 
     def test_no_separate_cache_write_rate_keeps_normal_input_charge(self):
         # 原先钉在 gpt-5.4 上，而官方页 2026-10-26 已不再发布它的费率。这里要的只是

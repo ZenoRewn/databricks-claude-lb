@@ -14,15 +14,16 @@ import copilot_pricing as p
 HTML = (Path(__file__).parent / 'fixtures/copilot-pricing-20261001.html').read_text()
 LIVE = (Path(__file__).parent / 'fixtures/copilot-pricing-20261118.html').read_text()
 DEC12 = (Path(__file__).parent / 'fixtures/copilot-pricing-20261212.html').read_text()
+DEC22 = (Path(__file__).parent / 'fixtures/copilot-pricing-20261222.html').read_text()
 PREVIOUS = (Path(__file__).parent / 'fixtures/copilot-pricing-20261019.html').read_text()
 OCT26 = (Path(__file__).parent / 'fixtures/copilot-pricing-20261026.html').read_text()
 # Worker scenarios run on the **current** snapshot: a fetched page older than
 # the bundled baseline is refused by design, so feeding the 2026-10-01 excerpt
 # to a worker would exercise the rejection path, not the schedule.
-PAGE = DEC12
+PAGE = DEC22
 # 跟着 LIVE 快照走。缓存的 fetched_at 早于 CHECKED_ON 会被 load_cache 按
 # provenance 拒绝，所以轮换快照必须一起挪这个基准时间。
-NOW = datetime(2026, 12, 12, 9, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 22, 9, tzinfo=timezone.utc)
 
 
 def async_test(fn):
@@ -41,11 +42,24 @@ def isolate_catalog():
 def test_the_bundled_baseline_is_a_parsed_snapshot_not_a_hand_list():
     # The baseline must stay exactly what the parser reads off the page it was
     # cut from — that is what keeps it from drifting into hand-typed numbers.
-    catalog = p.parse_pricing_html(DEC12, '2026-12-12')
+    catalog = p.parse_pricing_html(DEC22, '2026-12-22')
     assert catalog['models'] == p.MODELS
     assert catalog['long_context'] == p.LONG_CONTEXT
     assert catalog['promotion_end'] == p.PROMOTION_END
-    assert p.CHECKED_ON == '2026-12-12'
+    assert p.CHECKED_ON == '2026-12-22'
+
+
+def test_the_2026_12_22_rotation_adds_claude_5_6():
+    """12-12 → 12-22, measured. GHCP 上线 Opus/Sonnet 5.6，价格与 5.5 相同；
+    同期下架 6 个型号，新增 gemini-helium 与 kimi-k3.1-pro。"""
+    before = p.parse_pricing_html(DEC12, '2026-12-12')
+    after = p.parse_pricing_html(DEC22, '2026-12-22')
+    assert set(after['models']) - set(before['models']) == {
+        'claude-opus-5.6', 'claude-sonnet-5.6', 'gemini-helium', 'kimi-k3.1-pro'}
+    assert set(before['models']) - set(after['models']) == {
+        'claude-fable-5', 'gemini-3.8-flash', 'gemini-4-argon', 'grok-4.6', 'kimi-k3', 'mai-code-1.1-flash'}
+    assert after['models']['claude-opus-5.6'] == after['models']['claude-opus-5.5']
+    assert after['models']['claude-sonnet-5.6'] == after['models']['claude-sonnet-5.5']
 
 
 def test_the_2026_12_12_page_has_no_aria_labelledby_and_still_parses():
@@ -184,7 +198,7 @@ async def test_refresh_persists_and_new_instance_waits_until_seven_days(tmp_path
         again = p.PricingRefresh(worker.cache_path, clock=lambda: NOW + timedelta(days=1))
         await again.load_cache()
         assert again.next_due == NOW + timedelta(days=7)
-        assert p.get_metadata()['checked_on'] == '2026-12-12'
+        assert p.get_metadata()['checked_on'] == '2026-12-22'
         assert p.get_metadata()['refresh']['last_success_at'] == NOW.isoformat()
         assert p.get_metadata()['refresh']['stale'] is False
 
