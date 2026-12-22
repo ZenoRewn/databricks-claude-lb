@@ -27,42 +27,44 @@ data:
     auth:
       api_key: ${LB_API_KEY}
 
+    # ADB 用 workload identity（auth: aad）：claude-lb-id 已作为 service principal
+    # 加入每个工作区。2026-12-22 九个 PAT 同时失效后改用，不再依赖会过期的 token。
     endpoints:
       - name: centralus-adb-ws
         api_base: https://adb-7405606560645390.10.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_CENTRALUS_ADB_WS}
+        auth: aad
         weight: 1
       - name: eastus-adb-ws
         api_base: https://adb-7405618277982494.14.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_EASTUS_ADB_WS}
+        auth: aad
         weight: 1
       - name: eastus2-adb-ws
         api_base: https://adb-7405611375100611.11.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_EASTUS2_ADB_WS}
+        auth: aad
         weight: 1
       - name: northcentralus-adb-ws
         api_base: https://adb-7405612144831526.6.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_NORTHCENTRALUS_ADB_WS}
+        auth: aad
         weight: 1
       - name: southcentralus-adb-ws
         api_base: https://adb-7405615615815862.2.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_SOUTHCENTRALUS_ADB_WS}
+        auth: aad
         weight: 1
       - name: westus-adb-ws
         api_base: https://adb-7405614949147436.16.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_WESTUS_ADB_WS}
+        auth: aad
         weight: 1
       - name: australiaeast-adb-ws
         api_base: https://adb-7405606772229870.10.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_AUSTRALIAEAST_ADB_WS}
+        auth: aad
         weight: 1
       - name: canadacentral-adb-ws
         api_base: https://adb-7405612250023143.3.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_CANADACENTRAL_ADB_WS}
+        auth: aad
         weight: 1
       - name: japaneast-adb-ws
         api_base: https://adb-7405613397936662.2.azuredatabricks.net/serving-endpoints
-        token: ${ADB_TOKEN_JAPANEAST_ADB_WS}
+        auth: aad
         weight: 1
 
       # eastasia-adb-ws intentionally excluded: endpoint is control-plane READY,

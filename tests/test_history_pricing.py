@@ -36,7 +36,7 @@ class HistoricalReferenceTests(unittest.TestCase):
         self.assertAlmostEqual(quote['estimated_cost_usd'], (500*.2 + 100*.25 + 400*.02 + 200*1.2)/1000000)
 
     def test_five_live_missing_models_all_have_reference_prices(self):
-        for model in ('gpt-6-astra', 'gemini-3.8-flash', 'grok-4.6', 'gpt-6-luna', 'gpt-6-sol'):
+        for model in ('gpt-6-astra', 'gemini-4-hydrogen', 'grok-4.7', 'gpt-6-luna', 'gpt-6-sol'):
             with self.subTest(model=model):
                 q = pricing.estimate_history_reference(model, usage(), at=date(2026, 10, 1))
                 self.assertEqual(q['pricing_status'], 'complete')
@@ -45,7 +45,7 @@ class HistoricalReferenceTests(unittest.TestCase):
 
     def test_expired_invalid_and_unknown_are_distinct(self):
         self.assertIsNone(pricing.estimate_history_reference('gpt-6-future', usage()))
-        q = pricing.estimate_history_reference('gemini-3.8-flash', usage(), at=date(2027, 1, 1))
+        q = pricing.estimate_history_reference('mai-code-2', usage(), at=date(2027, 5, 17))
         self.assertEqual(q['pricing_status'], 'unknown')
         self.assertEqual(q['pricing_reason'], 'price_expired')
         for stats in (usage(inp=10, read=100), usage(inp=-1), usage(requests=0), usage(out=True)):
@@ -62,7 +62,7 @@ class HistoricalReferenceTests(unittest.TestCase):
     def test_bounds_contain_mixed_request_tiers(self):
         requests = [(150000, 500, 1000, 20000), (300000, 100, 2000, 100000), (100, 5000, 0, 0)]
         stats = usage(len(requests), *(sum(r[i] for r in requests) for i in range(4)))
-        for model in ('gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'grok-4.6'):
+        for model in ('gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-sol', 'grok-4.7'):
             actual = sum(pricing.estimate_request(model, *r)['estimated_cost_usd'] for r in requests)
             bounds = pricing.estimate_history_reference(model, stats)
             self.assertLessEqual(bounds['estimated_cost_min_usd'], actual)
@@ -80,7 +80,7 @@ class HistoryAPITests(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def test_history_prices_official_models_and_sums_ranges(self):
-        result = await self.call({'gpt-6-astra': usage(), 'gemini-3.8-flash': usage()})
+        result = await self.call({'gpt-6-astra': usage(), 'gemini-4-hydrogen': usage()})
         day = result['history'][0]
         self.assertEqual(day['pricing_status'], 'complete')
         self.assertIsNone(day['estimated_total_cost_usd'])

@@ -458,7 +458,6 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     # reasoning effort xhigh），/chat/completions 回 400 unsupported_api_for_model。
     "gpt-6.3-astra":      (RESPONSES_ENTRY_POINT,),
     "grok-4.7":           (RESPONSES_ENTRY_POINT,),
-    "mai-code-1.1-flash": (RESPONSES_ENTRY_POINT,),
     # 两个入口都实测可用
     "gpt-5.6-luna":       (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
     # 仅 Chat Completions（前四个由 Azure fallback 服务，不在 Copilot 价目表里）
@@ -471,7 +470,8 @@ OPENAI_COMPAT_DEFAULT_MODELS = {
     # `responses_chat_bridge` 翻译成 chat 服务（Codex 只说 Responses），所以两个入口都
     # 声明；关掉桥（RESPONSES_CHAT_BRIDGE_MODELS=""）时 Responses 那一项随之移除。
     # 同日 grok-4.6 / gemini-3.8-flash / gemini-4-argon 两个入口都回 400
-    # model_deprecated，已移出本表（价目保留，用于给历史用量计价）。
+    # model_deprecated，已移出本表。2026-12-22 mai-code-1.1-flash 从两个账户的 capability
+    # 与官方价目页同时消失，一并移出。
     "gemini-4-carbon":    (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
     "gemini-4-hydrogen":  (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
     "gemini-4-neon":      (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
@@ -2381,6 +2381,8 @@ class WorkspaceEndpoint:
     provider: str = 'databricks'
     auth_style: str = 'bearer'
     anthropic_version: Optional[str] = None
+    # Databricks 专用：'token' 用静态 PAT；'aad' 用 workload identity 换 Entra token。
+    auth: str = 'token'
 
     def __post_init__(self):
         if not isinstance(self.models, list) or not all(isinstance(m, str) and m.strip() for m in self.models):
@@ -2479,6 +2481,9 @@ AZURE_DECISION_PATH = "/providers/microsoft/v1/systemone"
 
 
 AZURE_AUTH_MODES = ('key', 'aad')
+DATABRICKS_AUTH_MODES = ('token', 'aad')
+# Azure Databricks 的固定 Entra 应用 id（全租户通用）。
+DATABRICKS_ENTRA_SCOPE = '2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default'
 _AZURE_CREDENTIAL = None
 
 
@@ -4175,7 +4180,13 @@ class ClaudeProxy:
         交换、会过期的会话 token，另外还要带 editor 头部（缺了 GitHub 会以
         「Please only use approved clients」回 403）。所以这个钩子是 async。
         """
-        return f"{endpoint.api_base}/anthropic/v1/messages", _messages_auth_headers(endpoint)
+        headers = _messages_auth_headers(endpoint)
+        if getattr(endpoint, 'auth', 'token') == 'aad':
+            # PAT 会过期且九个工作区会同时失效（2026-12-22 实测）；Entra token 由
+            # DefaultAzureCredential 缓存与续期。get_token 同步，放线程里。
+            token = await asyncio.to_thread(_azure_credential().get_token, DATABRICKS_ENTRA_SCOPE)
+            headers["Authorization"] = f"Bearer {token.token}"
+        return f"{endpoint.api_base}/anthropic/v1/messages", headers
 
     async def proxy_request(self, body: dict, stream: bool = False, request_id: Optional[str] = None):
         """代理请求到 Databricks 原生 Anthropic 端点。P1.4: request_id 沿路传到
@@ -8298,12 +8309,18 @@ def load_config(config_path: str = "config.yaml") -> tuple:
     # Databricks 端点
     endpoints = []
     for ep in config.get("endpoints", []):
+        auth = ep.get("auth", "token")
+        if auth not in DATABRICKS_AUTH_MODES:
+            raise ValueError(f'endpoints[{ep["name"]!r}].auth must be one of {DATABRICKS_AUTH_MODES}')
         endpoints.append(WorkspaceEndpoint(
             name=ep["name"],
             api_base=ep["api_base"],
-            token=resolve_credential(ep["token"], field=f'endpoints[{ep["name"]!r}].token'),
+            # aad 端点没有 token；token 端点仍要求引用解析得到值（见 resolve_credential）。
+            token="" if auth == "aad" else resolve_credential(
+                ep["token"], field=f'endpoints[{ep["name"]!r}].token'),
             weight=ep.get("weight", 1),
             models=ep.get("models", []),
+            auth=auth,
         ))
         logger.info(f"Loaded Databricks endpoint: {ep['name']}")
 

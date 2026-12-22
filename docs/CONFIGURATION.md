@@ -307,7 +307,11 @@ allowlist **只做减法**：它从候选里移除渠道，不新增候选、不
 
 ## Databricks
 
-每个 `endpoints[]` 配置独立 `name`、`api_base`、`token` 和权重。可用 `models` 限定转换后的原生模型名；没有白名单表示保留通配路由，不是上游能力认证。
+每个 `endpoints[]` 配置独立 `name`、`api_base`、`token` 和权重。
+
+**推荐 `auth: aad`（workload identity）代替 `token`。** 2026-12-22 九个工作区的 PAT 同时回 403 `Invalid access token`，没有 GHCP 优先规则的 Claude 模型全部失败。`auth: aad` 时不读 `token`，每次请求用 `DefaultAzureCredential` 取 Azure Databricks 资源（`2ff814a6-…/.default`）的 Entra token，缓存与续期由 SDK 负责。前提：Pod 的联邦身份（`claude-lb-id`）以 service principal 加入每个工作区并有 `workspace-access`；新建工作区时同样要加，否则该端点 401。`auth` 只接受 `token` / `aad`，写错拒绝启动。
+
+**新上的 Claude 模型可能只走 Unity Gateway。** 2026-12-22 `databricks-claude-*-5-6` 在 `serving-endpoints` 回 403 «newly launched model available only via Unity Gateway»，而 `/ai-gateway/anthropic/v1/messages` 上 `system.ai.claude-*-5-6` 当天仍 404。网关尚不支持 Unity Gateway 路径；这类模型先由 GHCP 服务（per-model 规则 Copilot 优先）。可用 `models` 限定转换后的原生模型名；没有白名单表示保留通配路由，不是上游能力认证。
 
 Claude 模型使用 `/v1/messages`。在 OpenAI 风格入口传入 Claude 模型会被拒绝，不会隐式换协议或供应商。模型映射和支持范围以代码配置及上游实际可用性为准。
 
