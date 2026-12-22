@@ -4,7 +4,7 @@ Author: Zeno Ren
 
 ## 当前运行版本
 
-最近一次已记录的 AKS 发布：**2026-12-18，应用源码 `90d6616`**：修复 Codex App 会话从 Gemini 切到 grok 时的 400（此前 `2ee22f8` 为 App 0.179 请求兼容）。见 [本次回执](reviews/2026-12-18-codex-app-request-compat/REPORT.md)。
+最近一次已记录的 AKS 发布：**2026-12-22，应用源码 `a36a83c`**：接入 GHCP Claude Opus/Sonnet 5.6；ADB 改用 workload identity（`auth: aad`），ConfigMap 同步改写。见 [本次回执](reviews/2026-12-22-claude-5-6-adb-entra/REPORT.md)。
 
 上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
