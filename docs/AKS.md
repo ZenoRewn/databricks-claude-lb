@@ -167,6 +167,8 @@ live 的 `maxUnavailable=1 + maxSurge=0 + replicas=1` 与 repo 的 `Recreate` �
 ACR=myacr  # 你的 Azure Container Registry 名字
 az acr login --name $ACR
 
+# 推荐：python -m operations.build_identity --build-tag <tag> --platform linux/amd64 [--dependency-stage dependencies-offline]
+# 它带齐源码身份参数，/version 才会是 matched；下面的裸 buildx 只会得到 unknown。
 # 构建（多架构推荐：AKS 默认 amd64；如果你用 ARM 节点改 --platform linux/arm64）
 docker buildx build --platform linux/amd64 \
   -t $ACR.azurecr.io/databricks-claude-lb:$(git rev-parse --short HEAD) \
