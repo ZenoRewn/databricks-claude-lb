@@ -30,6 +30,9 @@ Author: Zeno Ren
 
 ## 未确认项
 
-- `/version` 的 `verification` 为 `unknown`（上次 `matched`）：本次构建只传了 `SOURCE_REVISION`，未带 `SOURCE_MANIFEST_SHA256` 等参数。发布工具预检已核对运行文件 hash，代码身份无疑问；下次构建须带齐 `operations/build_identity.py` 给出的参数。
-- ADB 的 5.6 需等 Unity Gateway 上线 `system.ai.claude-*-5-6`，并由网关新增 Unity Gateway 接入方式后才能作为备用路径。
+- **待办（ADB 上线后）**：ADB 的 5.6 需等 Unity Gateway 上线 `system.ai.claude-*-5-6`，并由网关新增 Unity Gateway 接入方式后才能作为备用路径。
 - 新建 ADB 工作区时须同样添加 `claude-lb-id`，否则该端点 401。
+
+## 追加：构建身份补齐（`lb-attest-a36a83c`）
+
+首发镜像用裸 `docker buildx build` 只传了 `SOURCE_REVISION`，`/version` 的 `verification` 为 `unknown`。同一源码 `a36a83c` 改用 `python -m operations.build_identity --build-tag … --platform linux/amd64 --dependency-stage dependencies-offline` 重建（带齐 manifest hash、dirty/out-of-tree 标志），镜像 `sha256:e554df50be65ea4b513fbec3b81b1497cfaa316e6166e795c5a357cbcf1a9afb`；发布 `lb-attest-a36a83c` 终态 `succeeded`，`/version` 为 `a36a83c` / `matched`。**应用镜像一律用 `build_identity` 构建，不要直接 `docker build`。**
