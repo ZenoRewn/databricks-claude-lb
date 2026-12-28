@@ -125,6 +125,57 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0][1]['model'], 'databricks-claude-opus-5-5')
 
 
+class ResponseModelTests(unittest.IsolatedAsyncioTestCase):
+    """Classic `serving-endpoints` reports `databricks-claude-*`; Unity Gateway
+    reports `system.ai.claude-*` (both probed 2026-12-28). The caller sees one name."""
+    DELTA = (b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":'
+             b'{"type":"text_delta","text":"\\"system.ai.claude-opus-5-6\\" message_start"}}\n\n')
+
+    async def send(self, model, reported, stream):
+        def handler(request):
+            if stream:
+                return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=(
+                    b'event: message_start\ndata: {"message":{"id":"m","model": "' + reported.encode() +
+                    b'","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,'
+                    b'"output_tokens":1}},"type":"message_start"}\n\n' + self.DELTA +
+                    b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},'
+                    b'"usage":{"output_tokens":1}}\n\n'
+                    b'event: message_stop\ndata: {"type":"message_stop"}\n\n'))
+            return httpx.Response(200, json={
+                'id': 'm', 'type': 'message', 'role': 'assistant', 'model': reported, 'stop_reason': 'end_turn',
+                'content': [{'type': 'text', 'text': 'system.ai.claude-opus-5-6'}],
+                'usage': {'input_tokens': 3, 'output_tokens': 1}})
+        pool = main.ClaudeProxy(main.LoadBalancer([endpoint(unity_gateway_models=[OPUS])]), 'k')
+        await pool.client.aclose()
+        pool.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        body = {'model': model, 'max_tokens': 16, 'messages': [{'role': 'user', 'content': 'hi'}]}
+        with patch.object(main, 'usage_store', None):
+            response = await pool.proxy_request(body, stream=stream)
+            raw = b''.join([c async for c in response.body_iterator]) if stream else response.body
+        await pool.close()
+        return raw
+
+    async def test_json_names_the_model_like_the_classic_path_and_keeps_content(self):
+        got = json.loads(await self.send(OPUS, 'system.ai.claude-opus-5-6', False))
+        self.assertEqual(got['model'], OPUS)
+        self.assertEqual(got['content'][0]['text'], 'system.ai.claude-opus-5-6')
+
+    async def test_stream_rewrites_only_message_start(self):
+        raw = await self.send(OPUS, 'system.ai.claude-opus-5-6', True)
+        self.assertIn(b'"model": "databricks-claude-opus-5-6"', raw)
+        self.assertIn(self.DELTA, raw)
+
+    async def test_an_unexpected_name_is_passed_through(self):
+        """Only the exact name we substituted is ours to undo."""
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.assertIn(b'system.ai.other', await self.send(OPUS, 'system.ai.other', stream))
+
+    async def test_classic_path_is_untouched(self):
+        raw = await self.send('databricks-claude-opus-5-5', 'system.ai.claude-opus-5-6', True)
+        self.assertIn(b'"model": "system.ai.claude-opus-5-6"', raw)
+
+
 class PricingTests(unittest.TestCase):
     def test_5_6_does_not_fall_through_to_the_opus_5_rate(self):
         self.assertEqual(main.get_model_pricing(OPUS), main.MODEL_PRICING['opus-5-5'])

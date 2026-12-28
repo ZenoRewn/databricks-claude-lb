@@ -321,7 +321,7 @@ endpoints:
     unity_gateway_models: [databricks-claude-opus-5-6, databricks-claude-sonnet-5-6]
 ```
 
-- 名单内的模型改走 Unity Gateway，URL 与 `system.ai.` 模型名由网关换算；其他模型仍走 `serving-endpoints`。用量与计价仍记 `databricks-claude-*`。
+- 名单内的模型改走 Unity Gateway，URL 与 `system.ai.` 模型名由网关换算；其他模型仍走 `serving-endpoints`。响应里的 `model`（JSON 与流式 `message_start`）换回 `databricks-claude-*`，与经典路径一致；用量与计价也记这个名字。
 - 只接受 `databricks-claude-*` 拼法，写错拒绝启动。
 - 没声明的端点**不是** 5.6 的候选（`UNITY_GATEWAY_ONLY_MODELS`），所以全都没声明时请求会交给下一个 provider，而不是换来一个不触发转移的 403。
 - 跨 provider 转移只在上一个 provider「完全没服务」时发生：账户全部熔断、未配置或都不允许该模型。上游已经回答的 4xx/5xx 与执行状态不明的失败不会换 provider 重发。
