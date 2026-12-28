@@ -3,6 +3,7 @@ import json
 import unittest
 
 import httpx
+import effort_compat
 import main
 
 
@@ -40,3 +41,48 @@ class DeployedEffortTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(ep.active_requests, 0)
                     finally:
                         await proxy.close()
+
+
+class ResponsesEffortClampTests(unittest.TestCase):
+    """2026-12-18 实测 grok-4.7：minimal–max 200，ultra / none 400。Codex 的档位来自
+    模板（gpt-6.2-sol 含 ultra），用户选了上游不认的档位应降到最近的可用档，而不是 400。"""
+
+    def clamp(self, model, effort):
+        body = {"model": model, "reasoning": {"effort": effort, "summary": "auto"}}
+        change = effort_compat.clamp_responses_effort(body)
+        return body["reasoning"]["effort"], change, body["reasoning"]["summary"]
+
+    def test_ultra_degrades_to_max(self):
+        self.assertEqual(self.clamp("grok-4.7", "ultra"), ("max", ("ultra", "max"), "auto"))
+
+    def test_none_rises_to_minimal(self):
+        self.assertEqual(self.clamp("grok-4.7", "none")[:2], ("minimal", ("none", "minimal")))
+
+    def test_supported_levels_untouched(self):
+        for e in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(e=e):
+                self.assertEqual(self.clamp("grok-4.7", e)[:2], (e, None))
+
+    def test_unlisted_models_are_never_rewritten(self):
+        self.assertEqual(self.clamp("gpt-6.2-sol", "ultra")[:2], ("ultra", None))
+
+    def test_unknown_level_and_odd_shapes_pass_through(self):
+        self.assertEqual(self.clamp("grok-4.7", "turbo")[:2], ("turbo", None))
+        for body in ({"model": "grok-4.7"}, {"model": "grok-4.7", "reasoning": None},
+                     {"model": "grok-4.7", "reasoning": {"effort": 3}}):
+            with self.subTest(body=body):
+                self.assertIsNone(effort_compat.clamp_responses_effort(body))
+
+
+class ResponsesRouteClampTests(unittest.IsolatedAsyncioTestCase):
+    async def test_route_degrades_before_forwarding(self):
+        from unittest.mock import patch
+        seen = {}
+
+        async def fake_route(body, stream, api_type, **kw):
+            seen.update(body)
+            return "ok"
+        with patch.object(main, "_route_openai", fake_route):
+            await main._route_openai_responses(
+                {"model": "grok-4.7", "input": "hi", "reasoning": {"effort": "ultra"}}, False)
+        self.assertEqual(seen["reasoning"]["effort"], "max")

@@ -128,6 +128,151 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
 .cleanup-form { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin-top: 18px; } .field { display: flex; flex-direction: column; gap: 6px; font-size: 11px; }
 .field-key { flex: 1; min-width: 220px; max-width: 400px; } .feedback { font-size: 12px; line-height: 1.7; margin-top: 12px; color: var(--text-secondary); } .feedback[data-state=error] { color: var(--err); }
 .page-footer { color: var(--text-tertiary); border-top: 1px solid var(--separator-border); margin-top: 32px; padding-top: 18px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; font-size: 10px; }
+/* Lock screen. The gated content is `hidden`, i.e. display:none, so it leaves
+   both the tab order and the accessibility tree. Blur alone would do neither:
+   blurred content stays focusable and is still read out in full, and the usual
+   patch — aria-hidden on the wrapper — is itself a WCAG 4.1.2 failure because
+   the wrapper contains focusable controls. So the frosted glass here is the
+   card's own look, never the gate. */
+.panel-lock { display: grid; place-items: center; min-height: 54vh; padding: 28px 0; }
+.lock-card { width: min(480px,100%); padding: 32px; border: 1px solid var(--separator-border); border-radius: 22px; background: color-mix(in srgb, var(--background-primary) 72%, transparent); backdrop-filter: blur(18px) saturate(140%); -webkit-backdrop-filter: blur(18px) saturate(140%); box-shadow: var(--shadow-dialog); }
+.lock-card h2 { font-size: 17px; margin: 0 0 8px; letter-spacing: -.02em; }
+.lock-card > p { color: var(--text-secondary); font-size: 12px; line-height: 1.8; margin: 0 0 20px; }
+.lock-card form { display: flex; flex-direction: column; gap: 14px; }
+.lock-card .field-key { max-width: none; }
+.lock-card details { margin-top: 20px; border-top: 1px solid var(--separator-border); padding-top: 16px; }
+.lock-card summary { cursor: pointer; font-size: 12px; color: var(--text-secondary); }
+.lock-card details .field { margin: 14px 0; }
+.lock-mark { display: grid; place-items: center; width: 38px; height: 38px; margin-bottom: 16px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); font-size: 17px; }
+.session-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; justify-content: space-between; margin-bottom: 18px; padding: 10px 16px; border: 1px solid var(--separator-border); border-radius: 12px; background: var(--background-primary); }
+.session-bar .feedback { margin: 0; }
+/* Sub-tabs. One job per view: the four surfaces used to compete for the same
+   screen, and each one's feedback line sat at the top where an action taken at
+   the bottom scrolled it out of sight. */
+.subtab-bar { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 20px; padding: 4px; border: 1px solid var(--separator-border); border-radius: 12px; background: var(--background-secondary); }
+.subtab-btn { padding: 8px 14px; border: 0; border-radius: 9px; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 550; }
+.subtab-btn:hover { color: var(--text-primary); }
+.subtab-btn.active { background: var(--background-primary); color: var(--accent); box-shadow: 0 1px 2px #1c202814; }
+.subtab-panel { display: none; } .subtab-panel.active { display: block; }
+.subtab-panel h3 { font-size: 14px; margin: 0 0 6px; }
+/* "What this page can and cannot do", because the honest answer to "where is
+   the reveal button" is that there is none and why. */
+.capability-note { display: grid; gap: 6px; margin: 0 0 18px; padding: 14px 18px; border: 1px solid var(--separator-border); border-left: 3px solid var(--accent); border-radius: 12px; background: var(--background-primary); font-size: 12px; line-height: 1.7; color: var(--text-secondary); }
+.capability-note b { color: var(--text-primary); font-weight: 600; }
+.rule-editor { padding: 20px 22px; border: 1px solid var(--separator-border); border-radius: 16px; background: var(--background-primary); margin-bottom: 22px; }
+.rule-step { padding: 16px 0; border-top: 1px solid var(--separator-border); }
+.rule-step:first-of-type { border-top: 0; padding-top: 4px; }
+.rule-step > h4 { display: flex; align-items: baseline; gap: 8px; font-size: 12px; margin: 0 0 10px; font-weight: 600; }
+.rule-step > h4 small { font-weight: 400; color: var(--text-tertiary); font-size: 11px; }
+.step-no { display: grid; place-items: center; width: 18px; height: 18px; flex: 0 0 18px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 10px; font-weight: 700; }
+.rule-row { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+/* The resulting order, both providers always visible. The one that is not
+   first is labelled as kept, so "a preference reorders and never filters" is
+   something the control shows rather than something the prose claims. */
+.order-chain { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; font-size: 11px; }
+.order-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border-button-default); border-radius: 999px; background: var(--background-secondary); color: var(--text-secondary); }
+.order-chip.lead { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.order-chip small { color: var(--text-tertiary); font-size: 10px; }
+.order-arrow { color: var(--text-tertiary); }
+/* Scope badge on a column header: the matrix holds two layers side by side and
+   one of them is global. Saying so in the header is what keeps a global change
+   from looking like a per-model one. */
+.scope-tag { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 5px; font-size: 9px; font-weight: 600; letter-spacing: 0; text-transform: none; }
+.scope-tag.global { color: var(--warn); background: var(--warn-soft); }
+.scope-tag.local { color: var(--accent); background: var(--accent-soft); }
+/* `.field` stacks for forms, which reads badly in a narrow table cell: the box
+   ends up above its own label. */
+#ruleMatrix .field,#accountsTable .field,#keysTable .field { flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
+#keysTable .field { margin-right: 10px; }
+.verdict { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; }
+.verdict-why { display: block; color: var(--text-tertiary); font-size: 10px; margin-top: 3px; }
+.preview-line { margin-top: 16px; padding: 12px 16px; border-radius: 10px; background: var(--background-secondary); font-size: 11px; line-height: 1.8; color: var(--text-secondary); }
+.preview-line[data-state=warn] { color: var(--warn); background: var(--warn-soft); }
+.preview-line b { color: var(--text-primary); }
+/* Model-scoped routing workbench, sharing the Dashboard theme tokens. */
+#panelBody .subtab-bar { gap:24px; padding:0; border:0; border-radius:0; border-bottom:1px solid var(--separator-border); background:transparent; }
+#panelBody .subtab-btn { padding:11px 0 13px; border-radius:0; border-bottom:2px solid transparent; }
+#panelBody .subtab-btn.active { background:transparent; border-bottom-color:var(--accent); box-shadow:none; }
+#keysPolicyState .info-box[data-state=ok] { padding:9px 14px; margin-bottom:16px; font-size:11px; }
+.routing-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:14px; margin-bottom:18px; }
+.routing-heading h3 { font-size:18px; margin-bottom:5px; letter-spacing:-.02em; }
+.routing-heading .scope-note { margin:0; font-size:12px; }
+.routing-layout { display:grid; grid-template-columns:230px minmax(0,1fr); gap:20px; align-items:start; }
+.routing-catalogue { min-width:0; border:1px solid var(--separator-border); border-radius:12px; background:var(--background-primary); overflow:hidden; }
+.routing-search { padding:14px; border-bottom:1px solid var(--separator-border); }
+.routing-search input { width:100%; }
+.route-model { display:block; width:100%; text-align:left; padding:14px; background:transparent; border:0; border-left:3px solid transparent; border-bottom:1px solid var(--separator-border); color:var(--text-primary); }
+.route-model.selected { background:var(--accent-soft); border-left-color:var(--accent); }
+.route-model:hover { background:var(--background-secondary); }
+.route-model strong { display:block; font-size:12px; font-weight:550; overflow-wrap:anywhere; }
+.route-model span,.route-model small { display:block; font-size:11px; color:var(--text-tertiary); margin-top:5px; overflow-wrap:anywhere; }
+.route-defaults summary,.route-list-note { padding:12px 14px; margin:0; font-size:11px; color:var(--text-tertiary); }
+.route-defaults .route-model { padding-left:18px; }
+.route-detail { min-width:0; margin:0; padding:0; border-radius:12px; overflow:hidden; }
+.route-detail-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:17px 20px; border-bottom:1px solid var(--separator-border); }
+.route-detail-heading h4 { margin:0 0 5px; font-size:15px; overflow-wrap:anywhere; }
+.route-detail-heading .scope-note { margin:0; }
+.route-fields { min-width:0; padding:0 20px; margin:0; border:0; }
+.route-fields .rule-step { padding:18px 0; }
+.route-fields .rule-step h4 { font-size:13px; margin:0 0 10px; }
+.route-fields .routing-heading { margin:0; }
+.route-fields .field select { width:100%; }
+.route-fields select,.ops-form-grid select { color:var(--text-primary); background:var(--background-primary); border:1px solid var(--border-button-default); padding:9px 11px; border-radius:8px; font:inherit; }
+.route-fields .scope-note { margin:10px 0 0; font-size:11px; line-height:1.8; }
+.route-fields .table-wrap { margin:14px 0 0; border-radius:8px; }
+.route-fields table { white-space:normal; }
+.route-fields td,.route-fields th { padding:11px 10px; }
+.route-fields .verdict-why { font-size:11px; }
+.route-option { display:flex; align-items:center; gap:8px; font-size:12px; margin:9px 0; }
+.route-option input { accent-color:var(--accent); }
+.route-link { padding:4px 0; color:var(--accent); border:0; background:transparent; }
+.route-actions { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:16px 20px; background:var(--background-secondary); border-top:1px solid var(--separator-border); }
+.route-actions .scope-note { margin:0; }
+.route-actions .rule-row { gap:8px; }
+.route-review { margin:20px; padding:18px; border:1px solid var(--accent); border-radius:10px; }
+.route-review h4 { margin:0 0 8px; }
+.route-review table { white-space:normal; }
+.route-review td { overflow-wrap:anywhere; }
+.route-review-actions { justify-content:flex-end; margin-top:18px; }
+.route-warning { background:var(--warn-soft); color:var(--warn); padding:11px 13px; border-radius:8px; font-size:12px; line-height:1.8; }
+.route-editor-empty { min-height:300px; display:grid; align-content:center; justify-items:center; gap:12px; padding:25px; text-align:center; }
+.route-help { margin-top:20px; }
+.order-chain { align-items:stretch; }
+.order-chip { flex:1; min-width:120px; border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; align-items:start; }
+.order-chip.lead { border-color:var(--separator-border); color:var(--text-primary); background:var(--background-secondary); }
+.order-chip small { font-size:11px; }
+.order-arrow { align-self:center; }
+@media(max-width:1100px) { .routing-layout { grid-template-columns:185px minmax(0,1fr); gap:14px; } .route-fields { padding:0 14px; } .route-detail-heading,.route-actions { padding:14px; } }
+@media(max-width:850px) { .routing-layout { grid-template-columns:1fr; } #panelBody .subtab-bar { gap:12px 22px; } .route-model { padding:12px 14px; } .route-editor-empty { min-height:180px; } }
+/* Operations panels share list-first overviews and opt-in detail editors. */
+.ops-section-head { display:flex; align-items:start; justify-content:space-between; gap:18px; margin-bottom:20px; }
+.ops-section-head h3 { font-size:18px; letter-spacing:-.02em; margin:0 0 6px; }
+.ops-section-head p { margin:0; color:var(--text-secondary); font-size:12px; line-height:1.7; }
+.ops-identity { display:block; margin-top:5px; color:var(--text-tertiary); font-size:10px; line-height:1.7; }
+.ops-tags { display:flex; flex-wrap:wrap; gap:6px; }
+.ops-caption { padding:12px 16px; border-top:1px solid var(--separator-border); color:var(--text-tertiary); font-size:11px; line-height:1.7; }
+.ops-detail { padding:22px; border:1px solid var(--separator-border); border-radius:16px; background:var(--background-primary); margin:20px 0; }
+.ops-detail:empty { display:none; }
+.ops-detail-head { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:20px; }
+.ops-detail-head h4 { font-size:14px; margin:0 0 5px; overflow-wrap:anywhere; }
+.ops-detail .field { font-size:12px; }
+.ops-detail .ops-choice { display:flex; align-items:center; gap:8px; margin:10px 0; font-size:12px; }
+.ops-detail .ops-models { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:2px 18px; padding:12px 0; }
+.ops-detail .ops-models .ops-choice { min-width:0; overflow-wrap:anywhere; }
+.ops-detail-actions { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; padding-top:18px; margin-top:16px; border-top:1px solid var(--separator-border); }
+.ops-form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; }
+.ops-form-grid .field-key { max-width:none; min-width:0; }
+.ops-form-grid input,.ops-form-grid select { width:100%; }
+.ops-password { max-width:580px; }
+.ops-password .cleanup-form { display:grid; gap:18px; align-items:stretch; }
+.ops-password .field-key { max-width:none; }
+.ops-help { border-top:1px solid var(--separator-border); padding-top:16px; margin-top:22px; font-size:12px; line-height:1.8; color:var(--text-secondary); }
+.ops-help summary { cursor:pointer; color:var(--text-primary); font-weight:550; }
+.ops-danger { margin-top:28px; border-color:color-mix(in srgb,var(--err) 30%,var(--separator-border)); }
+.ops-danger summary { color:var(--err); }
+.ops-credential-add[open] > summary { margin-bottom:20px; }
+.ops-device { margin-top:22px; padding-top:18px; border-top:1px solid var(--separator-border); }
+@media (max-width:900px) { .ops-form-grid { grid-template-columns:1fr; } }
 @media (max-width:1100px) { .sidebar { padding-left: 10px; padding-right: 10px; } .app-shell { grid-template-columns: 188px minmax(0,1fr); } main { padding: 24px; } .topbar { padding: 0 24px; } .grid-2 { grid-template-columns: 1fr 1fr; } .page-heading { align-items: start; } }
 @media (max-width:800px) { .app-shell { grid-template-columns: 1fr; } .sidebar { position: static; height: auto; padding: 16px; border-right: 0; border-bottom: 1px solid var(--separator-border); } .brand { padding-bottom: 12px; } .nav-label,.sidebar-bottom,.nav-divider { display:none; } .tab-bar { flex-direction: row; overflow: auto; } .tab-btn { min-width: max-content; width: auto; } .topbar { padding: 0 16px; } main { padding: 24px 16px; } .page-heading { flex-direction: column; align-items: stretch; } .refresh-controls { justify-content: start; } .refresh-meta { text-align: left; } .grid-2 { grid-template-columns: 1fr; } .release-card { width: min(352px,calc(100vw - 32px)); } }
 @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
@@ -142,8 +287,10 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
       <button class="tab-btn active" id="nav-anthropic" data-tab="anthropic" role="tab" aria-controls="tab-anthropic" aria-selected="true"><span class="nav-icon" aria-hidden="true">DB</span>Databricks</button>
       <button class="tab-btn" id="nav-azure" data-tab="azure" role="tab" aria-controls="tab-azure" aria-selected="false" tabindex="-1"><span class="nav-icon" aria-hidden="true">AZ</span>Azure OpenAI</button>
       <button class="tab-btn" id="nav-copilot" data-tab="copilot" role="tab" aria-controls="tab-copilot" aria-selected="false" tabindex="-1"><span class="nav-icon" aria-hidden="true">GH</span>GitHub Copilot</button>
+      <button class="tab-btn" id="nav-foundry" data-tab="foundry" role="tab" aria-controls="tab-foundry" aria-selected="false" tabindex="-1"><span class="nav-icon" aria-hidden="true">FC</span>Foundry Claude</button>
       <div class="nav-divider" role="presentation"></div>
       <button class="tab-btn" id="nav-history" data-tab="history" role="tab" aria-controls="tab-history" aria-selected="false" tabindex="-1"><span class="nav-icon" aria-hidden="true">↗</span>历史用量</button>
+      <button class="tab-btn" id="nav-keys" data-tab="keys" role="tab" aria-controls="tab-keys" aria-selected="false" tabindex="-1"><span class="nav-icon" aria-hidden="true">⚿</span>密钥与渠道</button>
     </nav>
     <div class="sidebar-bottom"><a href="https://github.com/ZenoRewn/databricks-claude-lb" target="_blank" rel="noopener noreferrer">GitHub 项目 ↗</a><span id="uptimeTag">等待连接网关</span></div>
   </aside>
@@ -174,12 +321,161 @@ input { color: var(--text-primary); background: var(--background-primary); paddi
       </section>
       <section class="tab-panel" id="tab-azure" role="tabpanel" aria-labelledby="nav-azure"><div id="azureContent"><div class="info-box">正在读取 Azure OpenAI…</div></div></section>
       <section class="tab-panel" id="tab-copilot" role="tabpanel" aria-labelledby="nav-copilot"><div id="copilotContent"><div class="info-box">正在读取 GitHub Copilot…</div></div></section>
+      <section class="tab-panel" id="tab-foundry" role="tabpanel" aria-labelledby="nav-foundry"><div id="foundryContent"><div class="info-box">正在读取 Foundry Claude…</div></div></section>
       <section class="tab-panel" id="tab-history" role="tabpanel" aria-labelledby="nav-history">
         <div class="history-toolbar"><label for="histDays">最近</label><input id="histDays" type="number" value="7" min="1" max="365"><span>天</span><button class="btn btn-primary" id="refreshHistory" type="button">更新用量</button></div>
         <p class="scope-note">持久化历史跨进程保留；金额按当前公开参考价估算，长上下文档位不明时显示区间，不等同于历史账单。</p>
         <p class="feedback" id="historyStatus" role="status" hidden></p>
         <div id="historyContent"><div class="info-box">切换到此页后读取历史用量。</div></div>
         <details class="maintenance-panel"><summary>数据维护</summary><p>清理保留天数之前的持久化用量。删除后无法通过 Dashboard 撤销；请先确认备份。API Key 只用于本次清理请求，不保存在浏览器中。</p><form class="cleanup-form" id="cleanupForm"><label class="field" for="cleanDays">保留最近天数<input id="cleanDays" type="number" value="30" min="1" max="3650" required></label><label class="field field-key" for="managementKey">LB API Key<input id="managementKey" type="password" autocomplete="off" maxlength="4096" placeholder="仅用于这一次操作" required></label><button class="btn btn-danger" id="cleanupButton" type="submit">清理历史数据</button></form><div class="feedback" id="cleanupStatus" role="status"></div></details>
+      </section>
+      <section class="tab-panel" id="tab-keys" role="tabpanel" aria-labelledby="nav-keys">
+        <div class="panel-lock" id="panelLock">
+          <div class="lock-card">
+            <div class="lock-mark" aria-hidden="true">⚿</div>
+            <h2 id="panelLockTitle">需要面板密码</h2>
+            <p id="panelLockIntro">这一页的运维操作需要先解锁。解锁后 30 分钟内刷新页面仍然有效。</p>
+            <form id="panelLockForm">
+              <label class="field field-key" for="panelPassword">面板密码<input id="panelPassword" type="password" autocomplete="current-password" maxlength="1024" placeholder="至少 12 个字符"></label>
+              <button class="btn btn-primary" id="unlockPanels" type="submit">解锁</button>
+            </form>
+            <p class="feedback" id="panelLockFeedback" role="status" hidden></p>
+            <button class="btn" id="retryLockPanels" type="button" hidden>重试锁定</button>
+            <details id="panelKeyFallback">
+              <summary>改用 LB API Key 解锁</summary>
+              <p class="scope-note">忘记面板密码时走这条：有效的 LB API Key 始终可以换会话（持有它的人本来就能调用每个 admin 端点），解锁后可在「面板密码」里重设。</p>
+              <label class="field field-key" for="keysAdminKey">LB API Key<input id="keysAdminKey" type="password" autocomplete="off" maxlength="4096" placeholder="lb-…"></label>
+              <button class="btn" id="unlockWithKey" type="button">用 Key 解锁</button>
+            </details>
+            <p class="scope-note" style="margin-top:18px">会话以 <strong>HttpOnly cookie</strong> 承载，<strong>页面脚本不持有任何凭据</strong>，XSS 也没有可偷的东西。密码来自 <code>LB_DASHBOARD_PASSWORD</code> 或存储里的覆盖值；两者都没有时面板登录整体不可用，<strong>不会退化为无密码放行</strong>。连续 5 次失败按来源指数退避，退避期内正确密码也会被拒。<strong>这一页在入口层已由 OAuth 保护，但 <code>/admin/*</code> 没有</strong>，所以凭据仍然必要。</p>
+          </div>
+        </div>
+        <div id="panelBody" hidden>
+          <div class="session-bar">
+            <p class="feedback" id="panelSessionBar" role="status"></p>
+            <button class="btn" id="lockPanels" type="button">锁定</button>
+          </div>
+          <div id="keysPolicyState"></div>
+          <div class="subtab-bar" role="tablist" aria-label="密钥与渠道">
+            <button class="subtab-btn active" id="sub-nav-clientkeys" data-subtab="clientkeys" role="tab" aria-controls="sub-clientkeys" aria-selected="true">客户端密钥</button>
+            <button class="subtab-btn" id="sub-nav-routing" data-subtab="routing" role="tab" aria-controls="sub-routing" aria-selected="false" tabindex="-1">路由规则</button>
+            <button class="subtab-btn" id="sub-nav-accounts" data-subtab="accounts" role="tab" aria-controls="sub-accounts" aria-selected="false" tabindex="-1">GHCP 账户</button>
+            <button class="subtab-btn" id="sub-nav-codex" data-subtab="codex" role="tab" aria-controls="sub-codex" aria-selected="false" tabindex="-1">Codex 模型</button>
+            <button class="subtab-btn" id="sub-nav-credentials" data-subtab="credentials" role="tab" aria-controls="sub-credentials" aria-selected="false" tabindex="-1">上游凭据</button>
+            <button class="subtab-btn" id="sub-nav-panel" data-subtab="panel" role="tab" aria-controls="sub-panel" aria-selected="false" tabindex="-1">面板密码</button>
+          </div>
+
+          <section class="subtab-panel active" id="sub-clientkeys" role="tabpanel" aria-labelledby="sub-nav-clientkeys">
+            <div class="ops-section-head"><div><h3>客户端密钥</h3><p>核对身份并限制可用渠道；密钥在源头轮换。</p></div><button class="btn" id="refreshKeysPanel" type="button">重新读取</button></div>
+            <div id="keysContent"></div>
+            <p class="feedback" id="clientkeysFeedback" role="status" hidden></p>
+            <details class="ops-help"><summary>源头轮换与重读</summary>
+              <p>网关<strong>不生成也不存储</strong>客户端密钥明文，不提供明文查看或密钥重置。轮换请按以下顺序操作：</p>
+              <p>1. 在源头改：K8s Secret 或 <code>config.yaml</code> 的 <code>auth.api_keys</code>。<br>
+                 2. 回到这里点「源头已轮换，重读」—— 网关重读 <code>CONFIG_PATH</code> 的 auth 段，不重启、不影响在途请求。<br>
+                 3. 值写成 <code>${ENV}</code> 形式的取自进程环境，<strong>改文件不会改变它们</strong>，那种情况仍需一次滚动重启。</p>
+              <p class="scope-note">重读会立即作废旧密钥，<strong>包括你可能正在用来解锁本页的那一把</strong>，所以重读成功后会自动锁定。</p>
+              <div class="history-toolbar"><button class="btn" id="reloadKeys" type="button">源头已轮换，重读</button></div>
+            </details>
+          </section>
+
+          <section class="subtab-panel" id="sub-routing" role="tabpanel" aria-labelledby="sub-nav-routing">
+            <div class="routing-heading"><div><h3>路由规则</h3><p class="scope-note">先看生效规则（含 ConfigMap 的 model_routing 基线），再调整单个模型。未配置的模型沿用默认行为。</p></div><button class="btn btn-primary" id="addRule" type="button">＋ 添加规则</button></div>
+            <p class="feedback" id="routingFeedback" role="status" hidden></p>
+            <div id="routeAddPanel" class="rule-editor" hidden>
+              <h4>添加模型规则</h4><div class="rule-row">
+                <label class="field" for="ruleModel">从模型目录选择<select id="ruleModel"></select></label>
+                <label class="field" for="ruleModelCustom">或输入完整模型名<input id="ruleModelCustom" type="text" maxlength="190" placeholder="目录里还没有的新模型"></label>
+                <button class="btn btn-primary" id="startRule" type="button">继续配置</button><button class="btn" id="cancelAddRule" type="button">取消</button>
+              </div><p class="scope-note">手输名称不证明上游支持；继续后读取该模型的配置候选。</p>
+            </div>
+            <div class="routing-layout" id="routingLayout">
+              <div class="routing-catalogue"><label class="field routing-search" for="routeSearch">生效规则<input id="routeSearch" type="search" placeholder="搜索模型…" maxlength="190"></label><div id="routingContent"></div></div>
+              <div class="info-box route-editor-empty" id="routeEditorEmpty"><strong>选择一个模型查看规则</strong><span>在左侧查看生效规则，或添加模型规则。配置诊断会在选中后读取。</span></div>
+              <section class="route-detail rule-editor" id="routeEditor" aria-label="单模型规则编辑" hidden>
+                <div class="route-detail-heading"><div><h4 id="routeEditorModel"></h4><p class="scope-note" id="routeEditorState" role="status"></p></div><div class="rule-row"><button class="btn" id="retryRoutingDiagnostic" type="button">重读诊断</button><button class="btn" id="closeRouteEditor" type="button">关闭编辑</button></div></div>
+                <fieldset id="routeEditorFields" class="route-fields" disabled>
+                  <div class="rule-step"><h4>渠道优先序 <small>仅此模型</small></h4>
+                    <p class="scope-note">两个协议面各排一份，但存的是 <strong>同一份偏好</strong>：各面只认自己能服务的渠道，<code>databricks</code> 在 OpenAI 面、<code>azure_openai</code> 在 Messages 面都会被忽略。两边都只<strong>重排不停用</strong>，后续候选不代表失败后一定切换。</p>
+                    <h4 style="margin-top:14px">OpenAI 风格入口 <small><code>/v1/responses</code>、<code>/v1/chat/completions</code></small></h4>
+                    <label class="field" for="ruleProvider">优先渠道<select id="ruleProvider"><option value="">保持当前顺序</option></select></label><div class="order-chain" id="ruleOrderPreview"></div>
+                    <h4 style="margin-top:14px">Anthropic Messages 面 <small><code>/v1/messages</code></small></h4>
+                    <div class="rule-row"><label class="field" for="ruleMessagesProvider">第一跳<select id="ruleMessagesProvider"><option value="">保持当前顺序</option></select></label>
+                    <label class="field" for="ruleMessagesSecond">第二跳<select id="ruleMessagesSecond" disabled><option value="">按默认顺序</option></select></label></div>
+                    <div class="order-chain" id="ruleMessagesPaths"></div>
+                    <p class="scope-note" id="ruleMessagesNote">三条路径都说 Anthropic Messages 协议，所以可以互为回落。服务不了本模型的渠道也会列出并说明原因 —— 看不见不等于配漏了。</p></div>
+                  <div class="rule-step"><div class="routing-heading"><h4>GHCP 账户范围</h4><button class="btn route-link" id="routeManageAccounts" type="button">管理全局账户 ↗</button></div>
+                    <input id="ruleAccountMode" type="hidden" value="all">
+                    <label class="route-option"><input type="radio" name="routeAccountScope" value="all" checked>使用全部符合条件的账户</label>
+                    <label class="route-option"><input type="radio" name="routeAccountScope" value="selected">仅使用指定账户</label>
+                    <div id="ruleAccounts"></div><div class="preview-line" id="rulePreview" role="status">先选择一个模型。</div>
+                    <p class="scope-note">配置候选是时点判断，不代表实时流量或推理成功。全局账户状态在账户页修改。</p>
+                  </div>
+                  <div class="rule-step"><h4>入口与影响范围</h4><p class="scope-note" id="routeEntryImpact"></p><p class="scope-note">客户端密钥仍限制可用渠道；账户选择是集合，不改变会话亲和。<code>/v1/messages</code> 现在有三条路径，顺序由上面那一段决定。</p>
+                    <p class="scope-note">规则<strong>按模型身份匹配</strong>：同一模型的三种拼法（<code>databricks-claude-opus-5-5</code> / <code>claude-opus-5.5</code> / <code>claude-opus-5-5</code>）共用这一条规则，目录里选哪一种都一样。保存会把它收敛成一条，不会留下两份互相覆盖的顺序。</p></div>
+                </fieldset>
+                <div class="route-actions"><span class="scope-note" id="routeDirtyState"></span><div class="rule-row"><button class="btn" id="restoreRoute" type="button">恢复整条默认</button><button class="btn" id="resetRuleForm" type="button">放弃修改</button><button class="btn btn-primary" id="saveRule" type="button" disabled>检查并保存</button></div></div>
+                <div class="route-review" id="routeReview" role="region" aria-label="路由变更确认" hidden></div>
+              </section>
+            </div>
+            <details class="maintenance-panel route-help"><summary>路由范围、计价与诊断说明</summary><p>优先序只重排，不绕过客户端密钥限制。账户候选来自已读取的配置与能力快照，未按具体密钥、API 入口或会话模拟请求。给具体 <code>claude-*</code> 显式配置 GHCP/Foundry 偏好，才会开放其 Responses / Chat 入口；清除整条规则会撤销此放行。<code>databricks-claude-*</code> 用公开 API 参考价，裸 <code>claude-*</code> 用 GHCP 分档参考价。</p></details>
+          </section>
+
+          <section class="subtab-panel" id="sub-accounts" role="tabpanel" aria-labelledby="sub-nav-accounts">
+            <div class="ops-section-head"><div><h3>GHCP 账户</h3><p>启用状态与允许模型影响所有模型规则；单个模型的账户选择在「路由规则」设置。</p></div><button class="btn" id="refreshAccountsPanel" type="button">重新读取</button></div>
+            <div id="accountsContent"></div>
+            <p class="feedback" id="accountsFeedback" role="status" hidden></p>
+            <details class="ops-help"><summary>为什么启用账户后仍没有候选模型？</summary><p>模型侧的指定账户、账户允许模型和上游能力快照共同筛选，任一层都可能排除账户。到「路由规则」选择模型，可查看首个排除原因。候选覆盖只按已知模型计算，不代表实时流量。</p><p><strong>capability 是向上游的时点发现，不是能力认证。</strong>允许模型只能缩小范围，有效集 = capability ∩ 允许模型。停用账户请使用启用开关，不要清空勾选。凭据来源与发现时间可在账户详情中查看。</p></details>
+          </section>
+
+          <section class="subtab-panel" id="sub-codex" role="tabpanel" aria-labelledby="sub-nav-codex">
+            <div class="ops-section-head"><div><h3>Codex 模型</h3><p>控制 Codex 模型选择器里显式列出的条目。Codex App 只能选这里列出的模型。</p></div><button class="btn" id="refreshCodexPanel" type="button">重新读取</button></div>
+            <div id="codexContent"></div>
+            <p class="feedback" id="codexFeedback" role="status" hidden></p>
+            <details class="ops-help"><summary>可见性规则如何生效</summary><p>只能在<strong>网关能路由</strong>的模型里挑：路由不了的、没有 Responses 入口的（Chat / 图像 / 判定模型，Codex 只走 Responses）、Claude 都进不了 Codex。种子内的模型带有从 Codex 内置目录取来的真实元数据，可以隐藏；种子外的模型要显示必须选一个种子条目作<strong>模板</strong>，它的上下文窗口、reasoning 档位等全部<strong>推断</strong>自模板，不是该模型自己的 —— 选错可能让 Codex 发出上游不认的参数。</p><p>改动是运行时 overlay，<strong>立即生效</strong>，Codex 下次拉取模型列表时可见。ConfigMap 的 <code>codex_models</code> 段是基线，这里只能清除页面写入的规则。</p></details>
+          </section>
+
+          <section class="subtab-panel" id="sub-credentials" role="tabpanel" aria-labelledby="sub-nav-credentials">
+            <div class="ops-section-head"><div><h3>上游凭据</h3><p>先向上游校验，再封装存储。校验通过与运行加载是两个独立状态。</p></div><div class="ops-tags"><button class="btn" id="refreshCredentialsPanel" type="button">重新读取</button><button class="btn btn-primary" id="addCredential" type="button">新增凭据</button></div></div>
+            <div id="credentialsContent"></div>
+            <p class="feedback" id="credentialsFeedback" role="status" hidden></p>
+            <details class="ops-detail ops-credential-add" id="credentialEntry"><summary>录入新凭据</summary>
+              <form class="ops-form-grid" id="credentialForm">
+                <label class="field" for="credProvider">Provider<select id="credProvider"><option value="databricks">ADB (databricks)</option><option value="azure_openai">Foundry (azure_openai)</option><option value="copilot">GHCP (copilot)</option></select></label>
+                <label class="field" for="credAccount">账户名<input id="credAccount" type="text" maxlength="190" placeholder="与配置中已有端点不可同名" required></label>
+                <label class="field field-key" for="credSecret">凭据<input id="credSecret" type="password" autocomplete="off" maxlength="4096" placeholder="token / api key" required></label>
+                <label class="field" id="credApiBaseField" for="credApiBase">API Base<input id="credApiBase" type="url" maxlength="400" placeholder="https://…" required></label>
+                <label class="field" id="credDeploymentsField" for="credDeployments" hidden>Deployments<input id="credDeployments" type="text" maxlength="400" placeholder="Foundry 部署名，逗号分隔"></label>
+                <div class="ops-detail-actions" style="grid-column:1/-1"><span class="scope-note">校验通过后入库；需滚动重启才加载到运行端点。</span><button class="btn btn-primary" id="credentialSubmit" type="submit">校验并录入</button></div>
+              </form>
+              <div class="ops-device" id="credentialDeviceFlow" hidden><h4>通过 GitHub 授权录入</h4><p class="scope-note">填写账户名 → 开始授权 → 在 GitHub 完成 → 返回检查一次。无需手工粘贴 token。</p>
+              <div class="history-toolbar"><label class="field" for="deviceAccount">GHCP 账户名<input id="deviceAccount" type="text" maxlength="190" placeholder="如 gh-account-5"></label><button class="btn" id="deviceStart" type="button">开始 device flow</button><button class="btn" id="devicePoll" type="button">我已授权，检查一次</button></div>
+              <div class="feedback" id="deviceStatus" role="status"></div>
+              </div>
+            </details>
+            <details class="ops-help"><summary>凭据保护与生效方式</summary><p>凭据以 AES-256-GCM <strong>封装后</strong>存入用量库，密钥来自 <code>LB_CREDENTIAL_KEY</code>（不入库）；未配密钥时录入不可用，<strong>不会退化为存明文</strong>。<strong>页面只显示指纹与校验结果，不显示也不返回明文。</strong>运行进程内存仍有明文，封装密钥丢失则凭据不可恢复。录入与删除的运行效果都需下一次滚动重启。</p></details>
+          </section>
+
+          <section class="subtab-panel" id="sub-panel" role="tabpanel" aria-labelledby="sub-nav-panel">
+            <div class="ops-section-head"><div><h3>面板密码</h3><p>更改登录密码。忘记后可用有效的 LB API Key 解锁并重设。</p></div><button class="btn" id="refreshPasswordPanel" type="button">重新读取来源</button></div>
+            <div class="info-box ops-password" id="panelPasswordSource"></div>
+            <div class="ops-detail ops-password">
+              <form class="cleanup-form" id="panelPasswordForm" style="margin-top:0">
+                <label class="field field-key" for="pwCurrent">当前密码<input id="pwCurrent" type="password" autocomplete="current-password" maxlength="1024" placeholder="输入当前面板密码"></label>
+                <label class="field field-key" for="pwNew">新密码<input id="pwNew" type="password" autocomplete="new-password" maxlength="1024" placeholder="至少 12 个字符"></label>
+                <label class="field field-key" for="pwRepeat">再输一次<input id="pwRepeat" type="password" autocomplete="new-password" maxlength="1024"></label>
+                <button class="btn btn-primary" id="panelPasswordSubmit" type="submit">更改密码</button>
+              </form>
+              <p class="scope-note" style="margin-top:14px">至少 12 个字符。更改成功后<strong>其他会话立即失效</strong>，当前会话保留。</p>
+            </div>
+            <p class="feedback" id="panelFeedback" role="status" hidden></p>
+            <details class="ops-help ops-password"><summary>密码保护、登录退避与多副本边界</summary><p>存的是 PBKDF2-SHA256 单向验证器，不是密码，不依赖上游凭据的 AES 封装密钥。忘记即不可恢复，可用有效的 LB API Key 解锁后重设。长度按字符计算；错误当前密码会触发登录退避，退避期间正确密码也会被拒绝。</p><p>页内修改只对当前副本立即生效；其他副本在重新加载前可能仍接受旧密码。请同步 Secret 并安排滚动重启。</p></details>
+            <details class="ops-detail ops-danger ops-password"><summary>危险操作：清除存储的密码</summary>
+              <p class="scope-note">删除存储覆盖值后回到 <code>LB_DASHBOARD_PASSWORD</code>。<strong>环境变量也没配时，密码登录整体不可用</strong>，只能用 LB API Key 解锁。</p>
+              <div class="history-toolbar"><label class="field field-key" for="pwClearCurrent">当前密码<input id="pwClearCurrent" type="password" autocomplete="off" maxlength="1024"></label><button class="btn btn-danger" id="clearPanelPassword" type="button">清除存储的密码</button></div>
+            </details>
+          </section>
+        </div>
       </section>
       <footer class="page-footer"><span>Author: Zeno Ren</span><span>金额均为估算 · 流式 HTTP 200 不代表生成完成</span></footer>
     </main>
@@ -270,12 +566,15 @@ const TAB_INFO = {
   anthropic: ['Databricks','请求及 Token 累计包含启动恢复用量；模型与费用为今日累计，端点分布为本进程累计。'],
   azure: ['Azure OpenAI','Azure 渠道的请求分布与端点表现。此页为当前进程累计，不等同于资源配额或历史账单。'],
   copilot: ['GitHub Copilot','Copilot 渠道的请求、账户端点与费用估算。此页为当前进程累计，未知价格不会按零费用处理。'],
-  history: ['历史用量','查看已持久化的每日请求和模型用量，跨进程保留；未落盘的内存事件不在历史记录中。']
+  foundry: ['Foundry Claude','Foundry 在 Anthropic Messages 面（/v1/messages）服务 Claude，与 Azure OpenAI 是同一资源的两个面。按 CCU 计量，所以此页不报 per-token 费用 —— 那是未知，不是零。此页为当前进程累计。'],
+  history: ['历史用量','查看已持久化的每日请求和模型用量，跨进程保留；未落盘的内存事件不在历史记录中。'],
+  keys: ['密钥与渠道','管理访问边界、模型路由与上游账户。解锁后按任务查看六个子页。']
 };
 function switchTab(tab) {
   if (!TAB_INFO[tab]) return;
+  if (tab !== activeTab && activeTab === 'keys' && !guardRouteNavigation()) return;
   activeTab = tab;
-  document.getElementById('refreshControls').hidden = tab === 'history';
+  document.getElementById('refreshControls').hidden = tab === 'history' || tab === 'keys';
   document.querySelectorAll('.tab-btn').forEach(button => {
     const selected = button.dataset.tab === tab;
     button.classList.toggle('active', selected);
@@ -716,7 +1015,17 @@ async function fetchJSON(url, options = {}) {
     const response = await fetch(url, {...options, signal: controller.signal, cache: 'no-store', redirect: 'error'});
     if (!response.ok) {
       const error = new Error(response.status === 401 ? '鉴权失败（401），请检查 API Key。' : '服务返回 HTTP ' + response.status + '。');
-      error.status = response.status; throw error;
+      error.status = response.status;
+      // Carry the server's error code: "not configured" and "storage is down"
+      // are both 503, and only the code tells them apart. A non-JSON body
+      // simply leaves it undefined.
+      try {
+        const body = await response.json();
+        error.code = body && body.detail && body.detail.error && body.detail.error.code;
+        // The server's own wording, for 400s where it names exactly what to fix.
+        error.serverMessage = body && body.detail && body.detail.error && body.detail.error.message;
+      } catch (ignored) { /* no parsable body; status alone has to do */ }
+      throw error;
     }
     return await response.json();
   } catch (error) {
@@ -781,6 +1090,1750 @@ async function cleanupHistory() {
     field.value = ''; cleanupInFlight = false;
     document.getElementById('cleanupButton').disabled = false;
   }
+}
+
+// ---------- API keys & provider allow-lists ----------
+// This panel holds **no credential at all**. Unlocking exchanges a panel
+// password (or, where none is configured, an LB API Key) for an HttpOnly
+// session cookie; after that the browser carries the session and these scripts
+// have nothing worth stealing — an XSS here cannot lift a key out of a closure
+// variable, because there is no longer one to lift.
+//
+// The session is server-side and process-local: a 30-minute sliding window,
+// invalidated by the lock button, gone after a restart. A page reload keeps it,
+// which is the point — reloading used to mean retyping.
+let keysInFlight = false;
+let panelEpoch = 0;
+let panelLockInFlight = false;
+function panelRequestCurrent(epoch) { return epoch === panelEpoch && panelSession.authenticated; }
+let keyProviders = [];
+let keyProviderLabels = {};
+let routingAccounts = [];
+// Session facts only, never a credential. `expiresAt` is a local estimate used
+// for the countdown; the server stays the authority on validity.
+let panelSession = {authenticated: false, expiresAt: 0, passwordConfigured: false,
+                    passwordSource: 'none'};
+
+// Server codes that mean "this deployment never set that up", as opposed to
+// "it is set up and currently failing". Both arrive as 503.
+const NOT_CONFIGURED_CODES = new Set(['credential_store_unavailable', 'policy_store_unavailable']);
+
+// Every container that holds identity material read under the session. Locking
+// has to clear these too: a masked key, a fingerprint and an account name are
+// the very things the session authorised us to see.
+const PANELS = [
+  {url: '/admin/api-keys', container: 'keysContent', label: '密钥', render: p => renderKeys(p)},
+  {url: '/admin/model-routing', container: 'routingContent', label: '路由规则', render: p => renderRouting(p)},
+  {url: '/admin/copilot/accounts', container: 'accountsContent', label: 'GHCP 账户', render: p => renderAccounts(p)},
+  {url: '/admin/codex-models', container: 'codexContent', label: 'Codex 模型', render: p => renderCodexModels(p)},
+  {url: '/admin/credentials', container: 'credentialsContent', label: '凭据', render: p => renderCredentials(p)},
+];
+
+// Feedback now lives inside the section that caused it. Four surfaces shared one
+// line at the top of the page, so acting on the bottom one put the result
+// off-screen — the write succeeded and looked like nothing happened.
+function feedback(section) {
+  return document.getElementById(section + 'Feedback');
+}
+
+function say(section, state, text) {
+  const node = feedback(section);
+  if (!node) return;
+  node.hidden = false;
+  node.dataset.state = state;
+  node.textContent = text;
+}
+
+// ---- sub-tabs: one job per view ----
+const SUBTABS = ['clientkeys', 'routing', 'accounts', 'codex', 'credentials', 'panel'];
+let activeSubtab = 'clientkeys';
+
+function switchSubtab(name) {
+  if (!SUBTABS.includes(name)) return;
+  if (name !== activeSubtab && activeSubtab === 'routing' && !guardRouteNavigation()) return;
+  activeSubtab = name;
+  document.querySelectorAll('.subtab-btn').forEach(button => {
+    const selected = button.dataset.subtab === name;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-selected', String(selected));
+    button.tabIndex = selected ? 0 : -1;
+  });
+  document.querySelectorAll('.subtab-panel').forEach(panel => {
+    panel.classList.toggle('active', panel.id === 'sub-' + name);
+  });
+}
+
+function wireSubtabs() {
+  const buttons = Array.from(document.querySelectorAll('.subtab-btn'));
+  buttons.forEach((button, index) => {
+    button.addEventListener('click', () => switchSubtab(button.dataset.subtab));
+    button.addEventListener('keydown', event => {
+      let target;
+      if (event.key === 'ArrowRight') target = (index + 1) % buttons.length;
+      if (event.key === 'ArrowLeft') target = (index + buttons.length - 1) % buttons.length;
+      if (event.key === 'Home') target = 0;
+      if (event.key === 'End') target = buttons.length - 1;
+      if (target == null) return;
+      event.preventDefault();
+      switchSubtab(buttons[target].dataset.subtab);
+      buttons.find(item => item.dataset.subtab === activeSubtab)?.focus();
+    });
+  });
+}
+
+// The gate. While locked, `#panelBody` is `hidden` — display:none, so it leaves
+// the tab order *and* the accessibility tree. Blurring it instead would do
+// neither: blurred content stays focusable and screen readers still read it in
+// full. The usual patch for that, aria-hidden on the wrapper, is itself a WCAG
+// 4.1.2 failure (axe `aria-hidden-focus`) because the wrapper contains
+// focusable controls. So the frosted glass is the card's own styling, never the
+// gate — and nothing here is marked aria-modal, because this is not a dialog.
+function renderSessionBar() {
+  const bar = document.getElementById('panelSessionBar');
+  const lock = document.getElementById('panelLock');
+  const body = document.getElementById('panelBody');
+  lock.hidden = panelSession.authenticated;
+  body.hidden = !panelSession.authenticated;
+  document.getElementById('unlockPanels').disabled = panelLockInFlight;
+  document.getElementById('unlockWithKey').disabled = panelLockInFlight;
+  document.getElementById('retryLockPanels').disabled = panelLockInFlight;
+  if (panelSession.authenticated) {
+    const left = Math.max(0, Math.round((panelSession.expiresAt - Date.now()) / 60000));
+    bar.dataset.state = 'success';
+    bar.textContent = '已解锁 · 闲置有效期约剩余 ' + left + ' 分钟（以服务端会话为准）';
+    renderPasswordSource();
+    return;
+  }
+  // Offer the field that can actually work here, and say which one it is.
+  const configured = panelSession.passwordConfigured;
+  const pwField = document.getElementById('panelPassword');
+  const fallback = document.getElementById('panelKeyFallback');
+  document.getElementById('panelLockTitle').textContent =
+    configured ? '需要面板密码' : '需要 LB API Key';
+  document.getElementById('panelLockIntro').textContent = configured
+    ? '这一页的运维操作需要先解锁。解锁后 30 分钟内刷新页面仍然有效。'
+    : '这个部署没有配置面板密码，所以暂时用 LB API Key 解锁。解锁后可以在「面板密码」里设一个。';
+  if (pwField.parentElement) pwField.parentElement.hidden = !configured;
+  document.getElementById('unlockPanels').hidden = !configured;
+  // When there is no password the key is the only way in, so it should not be
+  // buried behind a disclosure.
+  fallback.open = !configured;
+  if (fallback.firstElementChild) fallback.firstElementChild.hidden = !configured;
+}
+
+function renderPasswordSource() {
+  const node = document.getElementById('panelPasswordSource');
+  if (!node) return;
+  const wording = {
+    store: '当前密码来自**存储的覆盖值**，它优先于环境变量。更改会覆盖存储里的这一份。',
+    env: '当前密码来自环境变量 LB_DASHBOARD_PASSWORD（基线）。第一次在这里更改会写入一个存储覆盖值，之后环境变量不再对本副本生效。',
+    none: '当前**没有配置任何面板密码**，所以面板登录只能用 LB API Key。在这里设一个即可启用密码登录（无需填当前密码，用 API Key 即可授权）。'
+  }[panelSession.passwordSource] || '';
+  node.textContent = wording.replace(/\*\*/g, '');
+  const current = document.getElementById('pwCurrent');
+  // Nothing to prove when nothing is configured; the API key authorises it.
+  if (current && current.parentElement) {
+    current.parentElement.hidden = panelSession.passwordSource === 'none';
+  }
+}
+
+// Session state is read from the server, not guessed. This is the panel's first
+// request, which is why GET /admin/session takes no credential: requiring one
+// to ask "must I log in?" would be circular.
+async function refreshPanelSession() {
+  const epoch = panelEpoch;
+  try {
+    const body = await fetchJSON('/admin/session');
+    if (epoch !== panelEpoch) return false;
+    if (!body.authenticated) clearPanelContents();
+    panelSession = {
+      authenticated: !!body.authenticated,
+      expiresAt: Date.now() + (body.expires_in || 0) * 1000,
+      passwordConfigured: !!body.password_configured,
+      passwordSource: body.password_source || 'none',
+    };
+  } catch (error) {
+    if (epoch !== panelEpoch) return false;
+    clearPanelContents();
+    panelSession = {authenticated: false, expiresAt: 0, passwordConfigured: false,
+                    passwordSource: 'none'};
+  }
+  renderSessionBar();
+  return panelSession.authenticated;
+}
+
+// Guard for a write. There is no credential to hand back — a truthy result only
+// means "the browser should still have a live session cookie".
+function panelReady(section) {
+  if (panelSession.authenticated && panelSession.expiresAt > Date.now()) return true;
+  say(section, 'error',
+      panelSession.authenticated ? '会话可能已过期，请重新解锁。' : '请先解锁本页。');
+  // Re-read rather than assume: the server decides, and it may still be valid.
+  refreshPanelSession();
+  return false;
+}
+
+function clearPanelContents() {
+  panelEpoch++;
+  resetRoutingState();
+  clearPanelEditors();
+  for (const panel of PANELS) {
+    document.getElementById(panel.container).innerHTML = '';
+  }
+  document.getElementById('keysPolicyState').innerHTML = '';
+  document.getElementById('ruleAccounts').innerHTML = '';
+  document.getElementById('ruleModel').innerHTML = '';
+  document.getElementById('ruleOrderPreview').innerHTML = '';
+  const mp = document.getElementById('ruleMessagesPaths'); if (mp) mp.innerHTML = '';
+  document.getElementById('rulePreview').textContent = '先选一个模型。';
+  for (const id of ['panelPassword', 'keysAdminKey', 'pwCurrent', 'pwNew', 'pwRepeat',
+    'pwClearCurrent', 'credSecret', 'credAccount', 'credApiBase', 'credDeployments',
+    'deviceAccount', 'ruleModelCustom', 'ruleModel', 'ruleProvider', 'routeSearch']) {
+    document.getElementById(id).value = '';
+  }
+  document.getElementById('ruleAccountMode').value = 'all';
+  document.getElementById('panelPasswordSource').textContent = '';
+  document.getElementById('deviceStatus').textContent = '';
+  for (const section of SUBTABS) {
+    const node = feedback(section);
+    if (node) { node.hidden = true; node.textContent = ''; }
+  }
+}
+
+function expirePanelSession() {
+  clearPanelContents();
+  panelSession = {...panelSession, authenticated: false, expiresAt: 0};
+  renderSessionBar();
+  const node = document.getElementById('panelLockFeedback');
+  node.hidden = false; node.dataset.state = 'warn'; node.textContent = '会话无效或已过期，请重新解锁。';
+}
+
+async function lockPanels(message) {
+  if (panelLockInFlight) return;
+  panelLockInFlight = true;
+  clearPanelContents();
+  panelSession = {...panelSession, authenticated: false, expiresAt: 0};
+  renderSessionBar();
+  const epoch = panelEpoch;
+  let acknowledged = false;
+  document.getElementById('retryLockPanels').hidden = true;
+  try {
+    // Server-side invalidation is the part that matters: clearing only the
+    // browser copy would leave a usable session behind.
+    await fetchJSON('/admin/session', {method: 'DELETE'});
+    acknowledged = true;
+  } catch (error) { /* locked locally either way */ }
+  finally {
+    panelLockInFlight = false;
+    if (epoch === panelEpoch) renderSessionBar();
+  }
+  if (epoch !== panelEpoch) return;
+  const node = document.getElementById('panelLockFeedback');
+  node.hidden = false;
+  node.dataset.state = message || !acknowledged ? 'warn' : 'success';
+  node.textContent = (message ? message + ' ' : '') + (acknowledged
+    ? '已锁定，会话已在服务端失效。' : '本页已锁定；服务端失效未能确认，请重试锁定。');
+  document.getElementById('retryLockPanels').hidden = acknowledged;
+}
+
+async function loadAllPanels() {
+  if (!panelSession.authenticated) return [];
+  const epoch = panelEpoch;
+  const results = await Promise.allSettled(PANELS.map(panel => fetchJSON(panel.url)));
+  if (!panelRequestCurrent(epoch)) return [];
+  if (results.some(result => result.status === 'rejected' && result.reason?.status === 401)) {
+    expirePanelSession(); return [];
+  }
+  const failed = [];
+  results.forEach((result, index) => {
+    const panel = PANELS[index];
+    if (result.status === 'fulfilled') { panel.render(result.value); return; }
+    const error = result.reason || {};
+    // "Not configured" is a fact about this deployment, not a failure. A
+    // missing channel answers 404; a storage layer that was never set up
+    // answers 503 with a code, which is the only thing separating it from a
+    // storage layer that is actually broken.
+    const absent = error.status === 404 || NOT_CONFIGURED_CODES.has(error.code);
+    if (!absent) failed.push(panel.label);
+    document.getElementById(panel.container).innerHTML =
+      '<div class="info-box" data-state="' + (absent ? 'ok' : 'warn') + '">'
+      + escapeHtml(absent ? '该渠道未配置。' : '暂时无法读取：' + (error.message || '未知错误'))
+      + '</div>';
+  });
+  if (failed.length) {
+    say('clientkeys', 'warn', failed.join('、') + ' 读取失败，其余各块可用。');
+  } else {
+    // Clear rather than leave the previous attempt's warning standing: a stale
+    // "failed to read" line above freshly loaded content is worse than silence.
+    const node = feedback('clientkeys');
+    if (node) { node.hidden = true; node.textContent = ''; }
+  }
+  return failed;
+}
+
+async function unlockPanels(useKey) {
+  if (panelLockInFlight) {
+    document.getElementById('panelPassword').value = '';
+    document.getElementById('keysAdminKey').value = '';
+    return;
+  }
+  if (keysInFlight) return;
+  const node = document.getElementById('panelLockFeedback');
+  const pwField = document.getElementById('panelPassword');
+  const keyField = document.getElementById('keysAdminKey');
+  const password = useKey ? '' : pwField.value;
+  const key = keyField.value.trim();
+  if (!password && !key) {
+    node.hidden = false; node.dataset.state = 'error';
+    node.textContent = panelSession.passwordConfigured && !useKey
+      ? '请输入面板密码。' : '请输入 LB API Key。';
+    (panelSession.passwordConfigured && !useKey ? pwField : keyField).focus?.();
+    return;
+  }
+  clearPanelContents();
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  node.hidden = false; node.dataset.state = 'pending'; node.textContent = '正在解锁…';
+  try {
+    // The credential travels in this one request and nothing retains it; what
+    // comes back is a cookie the browser owns and scripts cannot read.
+    await fetchJSON('/admin/session', {
+      method: 'POST',
+      headers: Object.assign({'content-type': 'application/json'},
+                             password ? {} : {'x-api-key': key}),
+      body: JSON.stringify(password ? {password} : {}),
+    });
+    if (epoch !== panelEpoch) return;
+    await refreshPanelSession();
+    if (!panelRequestCurrent(epoch)) return;
+    node.hidden = true;
+    await loadAllPanels();
+  } catch (error) {
+    if (epoch !== panelEpoch) return;
+    node.dataset.state = 'error';
+    node.textContent = error.status === 401 ? (password ? '密码不正确。' : 'API Key 无效。')
+      : error.status === 429 ? '尝试过于频繁，已临时锁定，请稍后再试。'
+      : error.status === 503 ? '未配置面板密码，请改用 LB API Key 解锁。'
+      : error.status === 400 ? '请输入面板密码，或一个有效的 LB API Key。'
+      : '未能解锁：' + error.message;
+    panelSession = {...panelSession, authenticated: false, expiresAt: 0};
+    renderSessionBar();
+  } finally {
+    // Neither field keeps its value past this one request.
+    pwField.value = ''; keyField.value = ''; keysInFlight = false;
+  }
+}
+
+// Re-read one section after a write succeeds, so nobody has to press a button
+// to see the result of their own change.
+async function reloadPanel(url) {
+  const panel = PANELS.find(item => item.url === url);
+  if (!panel || !panelSession.authenticated) return;
+  const epoch = panelEpoch;
+  try {
+    const payload = await fetchJSON(panel.url);
+    if (!panelRequestCurrent(epoch)) return;
+    panel.render(payload);
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    document.getElementById(panel.container).innerHTML =
+      '<div class="info-box" data-state="warn">重新读取失败，当前状态未确认：'
+      + escapeHtml(error.message) + '</div>';
+  }
+}
+
+function renderPolicyState(policy) {
+  const box = document.getElementById('keysPolicyState');
+  if (!policy) { box.innerHTML = ''; return; }
+  const wording = {
+    loaded: ['ok', '策略存储已加载，限制按设置生效。'],
+    stale: ['warn', '策略存储刷新失败，仍在执行最后一次成功读取的策略（可能已过时）。'],
+    unavailable: ['warn', '策略存储从未成功加载，当前**不施加任何渠道限制**。这是有意的降级 —— 限制层不应让网关整体不可用。'],
+    disabled: ['warn', '未配置策略存储，当前不施加渠道限制。']
+  }[policy.state] || ['warn', '策略存储状态未知。'];
+  // Counts per layer, because "did my rule actually persist?" is the first
+  // question when something does not take effect.
+  const counts = [
+    '已设置租户 ' + escapeHtml(String(policy.tenants ?? 0)),
+    '模型优先序 ' + escapeHtml(String(policy.model_preferences ?? 0)),
+    '账户限定 ' + escapeHtml(String(policy.model_accounts ?? 0)),
+    '账户策略 ' + escapeHtml(String(policy.accounts ?? 0)),
+    'Codex 可见性 ' + escapeHtml(String(policy.codex_visibility ?? 0)),
+    // 这几个数只统计存储里的行。config 的 model_routing 基线同样在生效，不单
+    // 独报会让「模型优先序 0」与页面上两条正在生效的规则直接矛盾 —— 而存储
+    // 不可达时，基线恰好是唯一还在生效的那一层。
+    ...(policy.baseline_models ? ['配置基线 ' + escapeHtml(String(policy.baseline_models))] : []),
+    // 「正在回落基线但还在重试」与「已经放弃」是两种状态，只有一种会自己好。
+    ...(policy.recovering ? ['正在重试加载'] : []),
+  ].join(' · ');
+  box.innerHTML = '<div class="info-box" data-state="' + wording[0] + '">' + escapeHtml(wording[1])
+    + ' <span class="scope-note">后端 ' + escapeHtml(policy.backend || 'unknown')
+    + ' · ' + counts + '</span></div>';
+}
+
+let panelKeysSnapshot = [];
+let panelAccountsSnapshot = [];
+let selectedKeyTenant = null;
+let selectedAccountName = null;
+
+function clearPanelEditors() {
+  panelKeysSnapshot = [];
+  panelAccountsSnapshot = [];
+  keyProviders = [];
+  keyProviderLabels = {};
+  selectedKeyTenant = null;
+  selectedAccountName = null;
+  for (const id of ['keyDetail', 'accountDetail']) {
+    const node = document.getElementById(id);
+    if (node) node.innerHTML = '';
+  }
+  const entry = document.getElementById('credentialEntry');
+  if (entry) entry.open = false;
+  deviceHandle = null;
+}
+
+function renderKeys(payload) {
+  keyProviders = Array.isArray(payload.providers) ? payload.providers : [];
+  keyProviderLabels = payload.provider_labels || {};
+  panelKeysSnapshot = payload.keys || [];
+  renderPolicyState(payload.policy);
+  const rows = panelKeysSnapshot.map(item => {
+    const channels = (item.providers || []).map(pid => '<span class="badge">'
+      + escapeHtml(keyProviderLabels[pid] || pid) + '</span>').join(' ');
+    const used = item.last_used_at ? new Date(item.last_used_at * 1000).toLocaleString() : '本进程内未使用';
+    return '<tr><td><strong>' + escapeHtml(item.tenant) + '</strong><span class="ops-identity"><code>'
+      + escapeHtml(item.masked || '（过短，不展示掩码）') + '</code> · sha256 前缀 '
+      + '<code>' + escapeHtml(item.fingerprint) + '</code></span></td>'
+      + '<td><div class="ops-tags">' + channels + '</div><span class="ops-identity">'
+      + (item.restricted ? '已设置渠道限制' : '跟随配置基线') + '</span></td>'
+      + '<td>' + escapeHtml(String(item.requests ?? 0)) + '</td>'
+      + '<td>' + escapeHtml(used) + '</td>'
+      + '<td><button class="btn" type="button" data-edit-key="' + escapeHtml(item.tenant) + '">编辑渠道</button></td></tr>';
+  }).join('');
+  document.getElementById('keysContent').innerHTML = rows
+    ? '<div class="table-wrap"><div class="table-scroll"><table id="keysTable"><thead><tr><th>租户 / 密钥身份</th>'
+      + '<th>允许渠道</th><th>本进程请求</th><th>最后使用</th><th></th></tr></thead><tbody>' + rows
+      + '</tbody></table></div><div class="ops-caption">不显示或返回密钥明文。请求数与最后使用是本进程计数，重启归零，不代表从未使用。</div></div><div class="ops-detail" id="keyDetail"></div>'
+    : '<div class="info-box">没有已注册的 API Key。</div>';
+  document.querySelectorAll('#keysTable [data-edit-key]').forEach(button => {
+    button.addEventListener('click', () => openKeyDetail(button.dataset.editKey));
+  });
+  if (selectedKeyTenant && panelKeysSnapshot.some(item => item.tenant === selectedKeyTenant)) openKeyDetail(selectedKeyTenant);
+  else selectedKeyTenant = null;
+}
+
+function openKeyDetail(tenant) {
+  const item = panelKeysSnapshot.find(key => key.tenant === tenant);
+  if (!item) return;
+  selectedKeyTenant = tenant;
+  const boxes = keyProviders.map(pid => '<label class="ops-choice"><input type="checkbox" data-tenant="'
+    + escapeHtml(tenant) + '" data-provider="' + escapeHtml(pid) + '"'
+    + ((item.providers || []).includes(pid) ? ' checked' : '') + '> '
+    + escapeHtml(keyProviderLabels[pid] || pid) + '</label>').join('');
+  document.getElementById('keyDetail').innerHTML = '<div class="ops-detail-head"><div><h4>' + escapeHtml(tenant)
+    + ' · 允许渠道</h4><span class="scope-note" id="keyDraftStatus">当前已保存设置</span></div><button class="btn" type="button" id="closeKeyDetail">关闭</button></div>'
+    + '<p class="scope-note">渠道限制只做减法，不会让渠道服务它本来不支持的模型。至少保留一个渠道。</p><div class="ops-tags">'
+    + boxes + '</div><div class="ops-detail-actions"><span class="scope-note">仅影响这个租户；保存后立即生效。</span><div class="ops-tags">'
+    + (item.restricted ? '<button class="btn" type="button" data-reset="' + escapeHtml(tenant) + '">恢复配置渠道</button>' : '')
+    + '<button class="btn btn-primary" type="button" data-save="' + escapeHtml(tenant) + '">保存渠道限制</button></div></div>';
+  document.getElementById('closeKeyDetail').addEventListener('click', () => {
+    selectedKeyTenant = null; document.getElementById('keyDetail').innerHTML = '';
+  });
+  document.querySelectorAll('#keyDetail [data-tenant]').forEach(box => {
+    box.addEventListener('change', () => { document.getElementById('keyDraftStatus').textContent = '有未保存修改'; });
+  });
+  document.querySelectorAll('#keyDetail [data-save]').forEach(button => {
+    button.addEventListener('click', () => saveTenantProviders(button.dataset.save));
+  });
+  document.querySelectorAll('#keyDetail [data-reset]').forEach(button => {
+    button.addEventListener('click', () => resetTenantProviders(button.dataset.reset));
+  });
+}
+
+async function saveTenantProviders(tenant) {
+  if (keysInFlight) return;
+  const providers = Array.from(document.querySelectorAll('#keyDetail [data-tenant]'))
+    .filter(box => box.dataset.tenant === tenant)
+    .filter(box => box.checked).map(box => box.dataset.provider);
+  if (!providers.length) {
+    say('clientkeys', 'error',
+        '至少要允许一个渠道，否则该租户将无法发起任何请求。要取消限制请点「恢复配置渠道」。');
+    return;
+  }
+  if (!panelReady('clientkeys')) return;
+  const epoch = panelEpoch;
+  if (!confirm('将限制租户 ' + tenant + ' 只能使用：' + providers.join('、') + '。立即生效。确认继续？')) return;
+  keysInFlight = true;
+  say('clientkeys', 'pending', '正在保存渠道限制…');
+  try {
+    const result = await fetchJSON('/admin/api-keys/' + encodeURIComponent(tenant) + '/providers',
+      {method: 'PUT', headers: {'content-type': 'application/json'},
+       body: JSON.stringify({providers})});
+    if (!panelRequestCurrent(epoch)) return;
+    say('clientkeys', 'success',
+        '租户 ' + tenant + ' 现在允许：' + (result.providers || []).join('、') + '。');
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/api-keys');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('clientkeys', 'error', error.status === 401 ? '会话无效，请重新解锁。'
+      : '未能确认保存结果，请重新读取渠道设置：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+async function resetTenantProviders(tenant) {
+  if (keysInFlight) return;
+  if (!panelReady('clientkeys')) return;
+  const epoch = panelEpoch;
+  if (!confirm('清除租户 ' + tenant + ' 的渠道限制，回到配置基线（config 里声明的全部渠道）。立即生效。确认继续？')) return;
+  keysInFlight = true;
+  say('clientkeys', 'pending', '正在重置渠道限制…');
+  try {
+    const result = await fetchJSON('/admin/api-keys/' + encodeURIComponent(tenant) + '/providers',
+      {method: 'DELETE'});
+    if (!panelRequestCurrent(epoch)) return;
+    say('clientkeys', 'success',
+        '租户 ' + tenant + ' 已回到配置基线：' + (result.providers || []).join('、') + '。');
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/api-keys');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('clientkeys', 'error', error.status === 401 ? '会话无效，请重新解锁。'
+      : '未能确认恢复结果，请重新读取渠道设置：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+async function reloadKeysFromSource() {
+  if (keysInFlight) return;
+  if (!panelReady('clientkeys')) return;
+  const epoch = panelEpoch;
+  if (!confirm('将从配置源重读客户端密钥。请先在源头（K8s Secret / env / 文件）完成轮换 —— 网关不会生成密钥。重读后旧密钥可能立即失效，包括你正在用来解锁本页的这一把。确认继续？')) return;
+  keysInFlight = true;
+  say('clientkeys', 'pending', '正在从源重读…');
+  try {
+    const result = await fetchJSON('/admin/api-keys/reload', {method: 'POST'});
+    if (!panelRequestCurrent(epoch)) return;
+    let text = '已重读 ' + result.keys + ' 个密钥，租户：' + (result.tenants || []).join('、') + '。';
+    if (result.env_interpolated) text += ' 注意：有 ${ENV} 形式的值取自进程环境，文件更新不改变它们，仍需滚动重启。';
+    // The key behind this session may well have just been rotated out, so the
+    // honest move is to lock rather than keep using something that may be dead.
+    await lockPanels(text + ' 已自动锁定 —— 这次轮换可能作废了会话背后的那把 key，请重新解锁。');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('clientkeys', 'error', error.status === 401 ? '会话无效，请重新解锁。'
+      : '未能确认重读结果，请重新核对源头与密钥身份：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+// ---------- GHCP accounts ----------
+// capability is read-only; the checkboxes can only ever narrow it, never add to
+// it. This is the account-side view — "which models may this account serve".
+// The routing panel above holds the model-side view, and the two intersect.
+function renderAccounts(payload) {
+  renderPolicyState(payload.policy);
+  panelAccountsSnapshot = payload.accounts || [];
+  const rows = panelAccountsSnapshot.map(a => {
+    const capability = a.capability || [];
+    const at = a.capability_at ? new Date(a.capability_at * 1000).toLocaleString() : '未发现';
+    const label = a.enabled ? '已启用'
+      : (a.enablement_source === 'config' && a.enabled_in_config === false
+        ? '未启用 · 配置声明不投入服务' : '已停用');
+    const count = a.serves_models;
+    const coverage = count == null ? '未知' : String(count) + ' 个已知模型';
+    const noCandidates = a.enabled && count === 0;
+    return '<tr><td><strong class="mono">' + escapeHtml(a.account) + '</strong><span class="ops-identity">本进程 '
+      + escapeHtml(String(a.requests ?? 0)) + ' 请求</span></td>'
+      + '<td><span class="badge ' + (a.enabled ? 'ok' : 'open') + '">' + escapeHtml(label) + '</span></td>'
+      + '<td><span class="badge ' + (noCandidates ? 'trial' : '') + '">' + escapeHtml(coverage) + '</span>'
+      + (noCandidates ? '<span class="ops-identity">已启用但无候选，检查模型侧选择与账户限制</span>' : '') + '</td>'
+      + '<td>' + escapeHtml(String(capability.length)) + ' 个模型<span class="ops-identity">' + escapeHtml(at) + '</span></td>'
+      + '<td><button class="btn" type="button" data-edit-account="' + escapeHtml(a.account) + '">账户详情</button></td></tr>';
+  }).join('');
+  document.getElementById('accountsContent').innerHTML = rows
+    ? '<div class="table-wrap"><div class="table-scroll"><table id="accountsTable"><thead><tr><th>账户</th>'
+      + '<th>全局启用</th><th>配置候选覆盖</th><th>能力快照</th><th></th></tr></thead><tbody>'
+      + rows + '</tbody></table></div><div class="ops-caption">候选覆盖按 ' + escapeHtml(String(payload.catalogue_models ?? 0))
+      + ' 个已知模型计算，不代表实时流量；能力快照不等于能力认证。</div></div><div class="ops-detail" id="accountDetail"></div>'
+    : '<div class="info-box">没有已配置的 GHCP 账户。</div>';
+  document.querySelectorAll('#accountsTable [data-edit-account]').forEach(b => {
+    b.addEventListener('click', () => openAccountDetail(b.dataset.editAccount));
+  });
+  if (selectedAccountName && panelAccountsSnapshot.some(a => a.account === selectedAccountName)) openAccountDetail(selectedAccountName);
+  else selectedAccountName = null;
+}
+
+function openAccountDetail(account) {
+  const a = panelAccountsSnapshot.find(item => item.account === account);
+  if (!a) return;
+  selectedAccountName = account;
+  const capability = a.capability || [];
+  // null follows capability; an explicit array remains selected even when empty.
+  const restricted = Array.isArray(a.allowed_models);
+  const needsDiscovery = a.enabled_in_config === false && !(a.configured_models || []).length && !capability.length;
+  const boxes = capability.map(model => '<label class="ops-choice"><input type="checkbox" data-account="'
+    + escapeHtml(account) + '" data-model="' + escapeHtml(model) + '"'
+    + (!restricted || a.allowed_models.includes(model) ? ' checked' : '') + (!restricted ? ' disabled' : '')
+    + '> ' + escapeHtml(model) + '</label>').join('');
+  document.getElementById('accountDetail').innerHTML = '<div class="ops-detail-head"><div><h4>' + escapeHtml(account)
+    + '</h4><span class="scope-note" id="accountDraftStatus">当前已保存设置 · 凭据来源：' + escapeHtml(a.token_source || '未知')
+    + '</span></div><span class="scope-tag global">影响所有模型</span></div>'
+    + '<label class="ops-choice"><input type="checkbox" data-enable="' + escapeHtml(account) + '"'
+    + (needsDiscovery ? ' data-needs-capability="1"' : '') + (a.enabled ? ' checked' : '') + '>全局启用此账户</label>'
+    + (needsDiscovery ? '<div class="info-box" data-state="warn">尚未发现能力。启用前请先「刷新能力」，避免成为未知范围的候选。</div>' : '')
+    + '<h4>允许模型</h4><label class="ops-choice"><input type="radio" name="accountAllowedMode" data-account-mode="all"'
+    + (!restricted ? ' checked' : '') + '>跟随能力快照（不额外限制）</label>'
+    + '<label class="ops-choice"><input type="radio" name="accountAllowedMode" data-account-mode="selected"'
+    + (restricted ? ' checked' : '') + '>仅允许指定模型</label><div class="ops-models">'
+    + (boxes || '<span class="scope-note">没有已发现模型，先刷新能力。</span>') + '</div>'
+    + '<p class="scope-note">只允许能力快照范围内的模型；停用账户请使用启用开关。配置候选还会受模型侧选择影响。</p>'
+    + '<div class="ops-detail-actions"><button class="btn" type="button" data-discover="' + escapeHtml(account)
+    + '">刷新能力</button><div class="ops-tags"><button class="btn" type="button" id="closeAccountDetail">取消</button>'
+    + '<button class="btn btn-primary" type="button" data-save-account="' + escapeHtml(account) + '">确认全局设置</button></div></div>';
+  document.getElementById('closeAccountDetail').addEventListener('click', () => {
+    selectedAccountName = null; document.getElementById('accountDetail').innerHTML = '';
+  });
+  document.querySelectorAll('#accountDetail [data-account-mode]').forEach(box => {
+    box.addEventListener('change', () => {
+      const selected = box.dataset.accountMode === 'selected';
+      document.querySelectorAll('#accountDetail [data-account]').forEach(model => {
+        model.disabled = !selected;
+        if (!selected) model.checked = true;
+      });
+      document.getElementById('accountDraftStatus').textContent = '有未保存修改 · 影响所有模型';
+    });
+  });
+  document.querySelectorAll('#accountDetail [data-enable], #accountDetail [data-account]').forEach(box => {
+    box.addEventListener('change', () => { document.getElementById('accountDraftStatus').textContent = '有未保存修改 · 影响所有模型'; });
+  });
+  document.querySelectorAll('#accountDetail [data-save-account]').forEach(b => {
+    b.addEventListener('click', () => saveAccount(b.dataset.saveAccount));
+  });
+  document.querySelectorAll('#accountDetail [data-discover]').forEach(b => {
+    b.addEventListener('click', () => discoverAccount(b.dataset.discover));
+  });
+}
+
+// Shared by the accounts table and the routing matrix, because the matrix holds
+// a second control onto this same global state. One writer, one confirmation
+// wording, one place to keep them honest about the scope.
+async function writeAccountEnablement(account, enabled) {
+  const result = await fetchJSON('/admin/copilot/accounts/' + encodeURIComponent(account),
+    {method: 'PUT', headers: {'content-type': 'application/json'},
+     body: JSON.stringify({enabled})});
+  renderPolicyState(result.policy);
+  return result;
+}
+
+async function saveAccount(account) {
+  if (keysInFlight) return;
+  const enableBox = Array.from(document.querySelectorAll('#accountDetail [data-enable]')).find(box => box.dataset.enable === account);
+  const enabled = enableBox ? !!enableBox.checked : true;
+  const boxes = Array.from(document.querySelectorAll('#accountDetail [data-account]')).filter(box => box.dataset.account === account);
+  const mode = Array.from(document.querySelectorAll('#accountDetail [data-account-mode]')).find(box => box.checked);
+  const selectedMode = mode ? mode.dataset.accountMode === 'selected' : true;
+  const chosen = boxes.filter(b => b.checked).map(b => b.dataset.model);
+  if (selectedMode && !chosen.length) {
+    say('accounts', 'error', '至少要勾选一个模型，或切换为「跟随能力快照」；再取消「启用」可停用账户。空的指定模型集合不能保存。');
+    return;
+  }
+  // 没有已发现能力就启用 = 通配，该账户会成为每个模型的候选，包括它席位没有的。
+  // 服务端也会拒（capability_unknown），这里先说清楚，省一次往返。
+  if (enabled && enableBox && enableBox.dataset.needsCapability === '1') {
+    say('accounts', 'error', '该账户尚无已发现能力，启用会让它成为所有模型的候选。请先点「刷新能力」。');
+    return;
+  }
+  if (!panelReady('accounts')) return;
+  const epoch = panelEpoch;
+  const body = {enabled};
+  if (mode || boxes.length) body.allowed_models = selectedMode ? chosen : null;
+  if (!confirm('账户 ' + account + '：' + (enabled ? '启用' : '停用')
+      + (body.allowed_models ? '，仅允许 ' + body.allowed_models.length + ' 个模型' : '，允许全部已发现模型')
+      + '。\n\n这是账户侧设置，对**所有模型**生效。立即生效。确认继续？')) return;
+  keysInFlight = true;
+  say('accounts', 'pending', '正在保存账户策略…');
+  try {
+    const result = await fetchJSON('/admin/copilot/accounts/' + encodeURIComponent(account),
+      {method: 'PUT', headers: {'content-type': 'application/json'},
+       body: JSON.stringify(body)});
+    if (!panelRequestCurrent(epoch)) return;
+    const a = result.account || {};
+    say('accounts', 'success', '账户 ' + account + ' 已更新：' + (a.enabled ? '启用' : '停用')
+      + '，允许 ' + (a.allowed_models ? a.allowed_models.length : (a.capability || []).length) + ' 个模型。');
+    renderPolicyState(result.policy);
+    // 账户策略变了，路由规则那边的「生效候选」也跟着变 —— 两块一起重读。
+    await reloadPanel('/admin/copilot/accounts');
+    if (!panelRequestCurrent(epoch)) return;
+    await reloadPanel('/admin/model-routing');
+    if (!panelRequestCurrent(epoch)) return;
+    await refreshRoutingDiagnostic(true);
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('accounts', 'error', error.status === 401 ? '会话无效，请重新解锁。'
+      : '未能确认保存结果，请重新读取账户策略：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+async function discoverAccount(account) {
+  if (keysInFlight) return;
+  if (!panelReady('accounts')) return;
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  say('accounts', 'pending', '正在向上游发现 ' + account + ' 的模型能力…');
+  try {
+    const result = await fetchJSON('/admin/copilot/accounts/' + encodeURIComponent(account) + '/discover',
+      {method: 'POST'});
+    if (!panelRequestCurrent(epoch)) return;
+    say('accounts', 'success',
+        account + ' 发现 ' + result.discovered + ' 个模型（时点快照，非能力认证）。');
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/copilot/accounts');
+    if (!panelRequestCurrent(epoch)) return;
+    await reloadPanel('/admin/model-routing');
+    if (!panelRequestCurrent(epoch)) return;
+    await refreshRoutingDiagnostic(true);
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('accounts', 'error', error.status === 401 ? '会话无效，请重新解锁。'
+      : '未能确认能力发现结果，请重新读取快照：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+// ---------- Codex picker visibility ----------
+// Every reason comes from the server (`codex_catalog.exclusion_reason`, the
+// same function that builds the `models` array). The page only words it; it
+// never decides on its own whether a row would appear in Codex.
+const CODEX_REASON_TEXT = {
+  claude_excluded: 'Claude 不进 Codex',
+  not_routable: '网关当前不可路由',
+  no_responses_entry: '无 Responses 入口，Codex 用不了',
+  not_in_seed: '种子里没有，需选模板',
+  hidden_by_operator: '运维隐藏',
+  client_version_too_low: '客户端版本过低',
+};
+let codexTemplates = [];
+
+function renderCodexModels(payload) {
+  renderPolicyState(payload.policy);
+  codexTemplates = payload.templates || [];
+  const options = '<option value="">选择模板…</option>' + codexTemplates.map(t =>
+    '<option value="' + escapeHtml(t) + '">' + escapeHtml(t) + '</option>').join('');
+  const rows = (payload.models || []).map(r => {
+    const m = escapeHtml(r.model);
+    const visible = r.reason == null;
+    const status = visible
+      ? '<span class="badge ok">Codex 可见</span>'
+      : '<span class="badge ' + (r.reason === 'hidden_by_operator' ? 'trial' : '') + '">'
+        + escapeHtml(CODEX_REASON_TEXT[r.reason] || r.reason) + '</span>';
+    const notes = [];
+    if (r.inferred_metadata && r.rule && r.rule.template) notes.push('元数据推断自 ' + r.rule.template);
+    if (r.source === 'config') notes.push('规则来自 ConfigMap codex_models');
+    else if (r.source === 'overlay') notes.push('规则来自页面写入');
+    // 只给有效的动作：路由不了 / 仅 Chat / 版本门槛的行按了也不会出现在 Codex 里。
+    const actionable = r.routable && !['no_responses_entry', 'not_routable', 'claude_excluded'].includes(r.reason);
+    let action = '';
+    if (actionable) {
+      if (visible) action = '<button class="btn" type="button" data-codex-hide="' + m + '">隐藏</button>';
+      else if (r.in_seed) action = '<button class="btn" type="button" data-codex-show="' + m + '">显示</button>';
+      else action = '<select data-codex-template="' + m + '" aria-label="' + m + ' 的元数据模板">' + options
+        + '</select> <button class="btn" type="button" data-codex-show-template="' + m + '">按模板显示</button>';
+    }
+    if (r.source === 'overlay') action += ' <button class="btn" type="button" data-codex-reset="' + m + '">清除规则</button>';
+    return '<tr><td><strong class="mono">' + m + '</strong>'
+      + (r.in_seed ? '' : '<span class="ops-identity">种子外</span>') + '</td>'
+      + '<td>' + status + (notes.length ? '<span class="ops-identity">' + escapeHtml(notes.join(' · ')) + '</span>' : '') + '</td>'
+      + '<td class="mono">' + escapeHtml((r.entry_points || []).join(', ') || '—') + '</td>'
+      + '<td>' + action + '</td></tr>';
+  }).join('');
+  document.getElementById('codexContent').innerHTML = rows
+    ? '<div class="table-wrap"><div class="table-scroll"><table id="codexTable"><thead><tr><th>模型</th>'
+      + '<th>Codex 选择器</th><th>已核验入口</th><th></th></tr></thead><tbody>' + rows
+      + '</tbody></table></div><div class="ops-caption">按模板显示的条目元数据是推断的；可见性只在可路由集合内生效。</div></div>'
+    : '<div class="info-box">没有可列出的模型。</div>';
+  document.querySelectorAll('#codexTable [data-codex-hide]').forEach(b => b.addEventListener('click',
+    () => saveCodexVisibility(b.dataset.codexHide, {shown: false})));
+  document.querySelectorAll('#codexTable [data-codex-show]').forEach(b => b.addEventListener('click',
+    () => saveCodexVisibility(b.dataset.codexShow, {shown: true})));
+  document.querySelectorAll('#codexTable [data-codex-show-template]').forEach(b => b.addEventListener('click',
+    () => showWithTemplate(b.dataset.codexShowTemplate)));
+  document.querySelectorAll('#codexTable [data-codex-reset]').forEach(b => b.addEventListener('click',
+    () => resetCodexVisibility(b.dataset.codexReset)));
+}
+
+async function showWithTemplate(model) {
+  const select = Array.from(document.querySelectorAll('[data-codex-template]'))
+    .find(node => node.dataset.codexTemplate === model);
+  const template = select ? select.value : '';
+  if (!template) {
+    say('codex', 'error', model + ' 不在种子里，先选一个元数据模板再显示。');
+    return;
+  }
+  await saveCodexVisibility(model, {shown: true, template});
+}
+
+async function saveCodexVisibility(model, body) {
+  if (keysInFlight) return;
+  if (!panelReady('codex')) return;
+  if (body.template && !confirm(model + ' 将以 ' + body.template + ' 为模板出现在 Codex 里。\n\n'
+      + '上下文窗口、reasoning 档位等元数据全部取自模板，不是该模型自己的。立即生效。确认继续？')) return;
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  say('codex', 'pending', '正在保存 ' + model + ' 的 Codex 可见性…');
+  try {
+    const result = await fetchJSON('/admin/codex-models/' + encodeURIComponent(model),
+      {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
+    if (!panelRequestCurrent(epoch)) return;
+    const visible = result.reason == null;
+    say('codex', 'success', model + (body.shown ? (visible ? ' 已显示在 Codex 里。' : ' 规则已保存，但仍不可见：'
+      + (CODEX_REASON_TEXT[result.reason] || result.reason) + '。') : ' 已隐藏。'));
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/codex-models');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('codex', 'error', '未能保存 Codex 可见性：' + (error.status === 400 && error.serverMessage
+      ? error.serverMessage : error.message));
+  } finally { keysInFlight = false; }
+}
+
+async function resetCodexVisibility(model) {
+  if (keysInFlight) return;
+  if (!panelReady('codex')) return;
+  if (!confirm('清除 ' + model + ' 的页面规则，回到 ConfigMap 基线（未声明则为种子默认）。立即生效。确认继续？')) return;
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  say('codex', 'pending', '正在清除 ' + model + ' 的规则…');
+  try {
+    const result = await fetchJSON('/admin/codex-models/' + encodeURIComponent(model), {method: 'DELETE'});
+    if (!panelRequestCurrent(epoch)) return;
+    say('codex', 'success', model + ' 的规则已清除，现在' + (result.reason == null ? '在 Codex 里可见。'
+      : '不可见：' + (CODEX_REASON_TEXT[result.reason] || result.reason) + '。'));
+    renderPolicyState(result.policy);
+    await reloadPanel('/admin/codex-models');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    say('codex', 'error', '未能确认清除结果，请重新读取：' + error.message);
+  } finally { keysInFlight = false; }
+}
+
+// ---------- Routing rules: model → provider → GHCP account ----------
+// Author: Zeno Ren. A model-scoped draft never changes global account policy.
+let defaultOrder = [];
+let defaultMessagesOrder = [];
+let providerLabels = {};
+let routingDiagnostic = null;
+let routingLast = null;
+const routeEditorState = {model: '', baseline: null, draft: null, dirty: false,
+  diagnosticState: 'idle', diagnostic: null, requestSequence: 0, review: null,
+  writeState: 'idle'};
+
+function currentRuleModel() { return routeEditorState.model; }
+function providerLabel(id) { return providerLabels[id] || id; }
+function routeCopy(value) { return JSON.parse(JSON.stringify(value)); }
+function routeBaseline(model) {
+  return ((routingLast && routingLast.preferences) || []).find(p => p.model === model)
+    || {model, providers: [], copilot_accounts: [], effective_openai_order: defaultOrder.slice(),
+        effective_messages_order: defaultMessagesOrder.slice(),
+        effective_copilot_accounts: [], opens_claude_on_openai_entry_points: false};
+}
+function routeDraftFrom(snapshot) {
+  return {providerChoice: '', messagesProviderChoice: '', messagesSecondChoice: '',
+    accountMode: (snapshot.copilot_accounts || []).length ? 'selected' : 'all',
+    accounts: (snapshot.copilot_accounts || []).slice()};
+}
+function routeSameSet(a, b) { return JSON.stringify([...a].sort()) === JSON.stringify([...b].sort()); }
+function routeOrder() {
+  const choice = routeEditorState.draft?.providerChoice || '';
+  return choice ? [choice, ...defaultOrder.filter(p => p !== choice)]
+    : (routeEditorState.baseline?.effective_openai_order || defaultOrder).slice();
+}
+// Three providers, so naming the first two fixes the whole order — which is why
+// the second select is the entire remaining expressiveness and no reordering
+// widget is needed. A second hop without a first hop is meaningless (there is
+// nothing for it to come after), and repeating the first would be rejected by
+// `ordered_providers`, so both are dropped here rather than relying on the
+// select being disabled: the draft is the thing that gets submitted.
+function routeMessagesSegment() {
+  const draft = routeEditorState.draft;
+  const first = draft?.messagesProviderChoice || '';
+  if (!first) return [];
+  const second = draft.messagesSecondChoice || '';
+  return second && second !== first ? [first, second] : [first];
+}
+function routeMessagesOrder() {
+  const named = routeMessagesSegment();
+  return named.length ? [...named, ...defaultMessagesOrder.filter(p => !named.includes(p))]
+    : (routeEditorState.baseline?.effective_messages_order || defaultMessagesOrder).slice();
+}
+// One stored preference feeds both surfaces, so writing more than was chosen
+// leaks across them: spelling out the messages order while only the OpenAI
+// surface was set would hand `copilot` a position the operator never asked for,
+// and the messages surface would silently stop following its default.
+//
+// So a single choice writes a single provider — the backend appends each
+// surface's default behind it. Only when **both** surfaces are set do the two
+// segments have to be reconciled, and `copilot` (the one provider they share)
+// is the anchor: splicing the OpenAI segment around copilot's position inside
+// the messages segment leaves both surfaces leading with their own choice.
+function routeSavedChoice(surface) {
+  // `providers` is replaced wholesale, so an edit to one surface must carry the
+  // other surface's **saved** choice along. Emitting only the edited segment
+  // silently reverts the untouched one to its default.
+  const saved = (routeEditorState.baseline || {}).providers || [];
+  return saved.find(p => surface.includes(p)) || '';
+}
+function routeMergedPreference() {
+  const draft = routeEditorState.draft;
+  if (!draft) return null;
+  // «Hold current order» on both surfaces means omit `providers` entirely —
+  // never rewrite it. Only an actual choice makes this segment part of the write.
+  if (!draft.providerChoice && !draft.messagesProviderChoice) return null;
+  const openaiChoice = draft.providerChoice || routeSavedChoice(defaultOrder);
+  const messagesChoice = draft.messagesProviderChoice || routeSavedChoice(defaultMessagesOrder);
+  if (!openaiChoice && !messagesChoice) return null;
+  // The messages segment can be two providers long now, so it is emitted whole
+  // rather than as its leader — `[first]` would silently discard the second hop.
+  if (!openaiChoice) return routeMessagesSegment().length ? routeMessagesSegment() : [messagesChoice];
+  if (!messagesChoice) return [openaiChoice];
+  const messages = routeMessagesOrder();
+  const openai = routeOrder();
+  const anchor = openai.indexOf('copilot');
+  const before = anchor >= 0 ? openai.slice(0, anchor) : [];
+  const after = anchor >= 0 ? openai.slice(anchor + 1) : openai;
+  const at = messages.indexOf('copilot');
+  const merged = at >= 0
+    ? [...messages.slice(0, at), ...before, 'copilot', ...after, ...messages.slice(at + 1)]
+    : [...messages, ...openai];
+  return merged.filter((p, index) => merged.indexOf(p) === index);
+}
+function routePayload() {
+  const draft = routeEditorState.draft;
+  if (!draft) return null;
+  const providers = routeMergedPreference();
+  // An unset order stays unwritten: storing a list equal to today's default
+  // would turn «no opinion» into an opinion that outlives the default.
+  return Object.assign({copilot_accounts: draft.accountMode === 'all' ? [] : draft.accounts.slice()},
+    providers ? {providers} : {});
+}
+function routeDiagnosticReady() {
+  return routeEditorState.diagnosticState === 'ready'
+    && routeEditorState.diagnostic?.model === routeEditorState.model;
+}
+function routeCandidates() {
+  if (!routeDiagnosticReady()) return null;
+  const draft = routeEditorState.draft;
+  if (draft.accountMode === 'selected' && !draft.accounts.length) return [];
+  return (routeEditorState.diagnostic.accounts || [])
+    .filter(a => a.serves_model_ignoring_selection === true
+      && (draft.accountMode === 'all' || draft.accounts.includes(a.account)))
+    .map(a => a.account);
+}
+function routeCanSave() {
+  const draft = routeEditorState.draft;
+  return !!draft && routeDiagnosticReady() && routeEditorState.dirty && !keysInFlight
+    && (draft.accountMode === 'all' || draft.accounts.length > 0)
+    // Each choice is validated against **its own** surface. Checking both
+    // against defaultOrder is what made azure_anthropic unsavable.
+    && (!draft.providerChoice || defaultOrder.includes(draft.providerChoice))
+    && (!draft.messagesProviderChoice || defaultMessagesOrder.includes(draft.messagesProviderChoice))
+    // The second hop needs no clause of its own: `routeMessagesSegment()` is the
+    // single place that decides whether it counts, and a second validator here
+    // would be a copy of that rule free to drift from it.
+    && (!draft.messagesSecondChoice || defaultMessagesOrder.includes(draft.messagesSecondChoice));
+}
+function renderOrderPreview() {
+  const order = routeOrder();
+  document.getElementById('ruleOrderPreview').innerHTML = order.map((p, index) =>
+    (index ? '<span class="order-arrow" aria-hidden="true">→</span>' : '')
+    + '<span class="order-chip' + (index ? '' : ' lead') + '"><strong>'
+    + escapeHtml(providerLabel(p)) + '</strong><small>'
+    + (index ? '保留为后续候选' : '优先候选渠道') + '</small></span>').join('');
+}
+const MESSAGES_PATH_REASON_TEXT = {
+  provider_not_configured: ['未配置该渠道', '需在 config 增加该 provider 的 endpoints 并重启'],
+  no_endpoint_permits_model: ['没有端点允许本模型', 'ADB/Foundry 看 models/deployments，GHCP 看账户启用态与能力快照'],
+};
+function renderMessagesPaths() {
+  const host = document.getElementById('ruleMessagesPaths');
+  if (!host) return;
+  const known = (routeEditorState.baseline || {}).messages_paths || [];
+  if (!known.length) { host.innerHTML = '<span class="order-chip"><strong>—</strong><small>保存后可见</small></span>'; return; }
+  // Order comes from the draft, reasons and endpoint counts from the diagnostic.
+  // Reading order from the baseline made a fresh choice look like a no-op — the
+  // same «work out the effect before saving» contract as renderOrderPreview.
+  const order = routeMessagesOrder();
+  const paths = [...known].sort((a, b) => {
+    const rank = p => { const at = order.indexOf(p.provider); return at < 0 ? order.length : at; };
+    return rank(a) - rank(b);
+  });
+  host.innerHTML = paths.map((path, index) => {
+    const reason = MESSAGES_PATH_REASON_TEXT[path.reason];
+    const serving = !path.reason;
+    const note = serving
+      ? (path.endpoints_serving_model + '/' + path.endpoints_total + ' 个端点可服务')
+      : escapeHtml(reason ? reason[0] : String(path.reason));
+    return (index ? '<span class="order-arrow" aria-hidden="true">→</span>' : '')
+      + '<span class="order-chip' + (serving && !index ? ' lead' : '') + '"'
+      + (serving ? '' : ' data-state="blocked"')
+      + ' title="' + escapeHtml(path.forwarded_model) + '"><strong>'
+      + escapeHtml(path.label) + (serving ? '' : ' ✕') + '</strong><small>'
+      + note + '</small><small style="opacity:.7">' + escapeHtml(path.forwarded_model) + '</small></span>';
+  }).join('');
+  const blocked = paths.filter(p => p.reason);
+  const note = document.getElementById('ruleMessagesNote');
+  if (note) {
+    note.textContent = blocked.length
+      ? '三条路径都说 Anthropic Messages，可互为回落。当前有 ' + blocked.length
+        + ' 条不可用：' + blocked.map(p => p.label + '（' + ((MESSAGES_PATH_REASON_TEXT[p.reason] || [p.reason])[0]) + '）').join('、')
+        + '。同一模型在三家有三种拼法，芯片下方即该渠道实际收到的模型名。'
+      : '三条路径都说 Anthropic Messages，可互为回落。芯片下方是该渠道实际收到的模型名 —— 同一模型在三家拼法不同。';
+  }
+}
+const REASON_TEXT = {
+  account_disabled: ['运维已停用（全局）', '到 GHCP 账户页开启'],
+  account_never_enabled: ['从未启用', '先发现能力，再到 GHCP 账户页启用'],
+  not_selected_for_model: ['本模型未选择', '调整本页账户范围'],
+  excluded_by_allowed_models: ['账户允许模型未包含', '到 GHCP 账户页调整'],
+  not_in_capability: ['能力快照未包含', '可在 GHCP 账户页重新发现'],
+  not_in_configured_models: ['配置 models 未包含', '需修改配置并重启'],
+  api_type_unsupported: ['入口形状不支持', '查看账户 api_types 配置'],
+};
+
+function renderMessagesSecondOptions() {
+  // Built from the first hop, not once at load: offering the leader again would
+  // produce a repeated provider, which the backend rejects outright. Without a
+  // first hop there is nothing for a second one to follow, so the control stays
+  // disabled rather than silently ignored.
+  const node = document.getElementById('ruleMessagesSecond');
+  if (!node) return;
+  const draft = routeEditorState.draft;
+  const first = draft?.messagesProviderChoice || '';
+  const available = defaultMessagesOrder.filter(p => p !== first);
+  node.disabled = !first;
+  node.innerHTML = '<option value="">按默认顺序</option>'
+    + available.map(p => '<option value="' + escapeHtml(p) + '">' + escapeHtml(providerLabel(p))
+      + ' 第二</option>').join('');
+  // Replacing the options resets the select to its first entry — the browser
+  // discards the option nodes rather than re-matching the value, so the choice
+  // has to be put back from the draft. Without this the control looked right
+  // and then submitted the leader alone, since `renderRulePreview` reads the
+  // DOM back into the draft on the next pass.
+  const second = draft?.messagesSecondChoice || '';
+  node.value = available.includes(second) ? second : '';
+}
+function syncRouteFields() {
+  const draft = routeEditorState.draft;
+  if (!draft) return;
+  document.getElementById('ruleProvider').value = draft.providerChoice;
+  document.getElementById('ruleMessagesProvider').value = draft.messagesProviderChoice;
+  renderMessagesSecondOptions();
+  document.getElementById('ruleMessagesSecond').value = draft.messagesSecondChoice;
+  document.getElementById('ruleAccountMode').value = draft.accountMode;
+  document.querySelectorAll('[name="routeAccountScope"]').forEach(input => {
+    input.checked = input.value === draft.accountMode;
+  });
+}
+function renderRuleAccounts() {
+  const node = document.getElementById('ruleAccounts');
+  const state = routeEditorState;
+  if (!state.model) { node.innerHTML = ''; renderRulePreview(false); return; }
+  if (!routeDiagnosticReady()) {
+    node.innerHTML = '<div class="info-box">' + (state.diagnosticState === 'loading'
+      ? '正在读取此模型的配置诊断…' : '配置诊断尚未确认，请重试读取后再保存。') + '</div>';
+    renderRulePreview(false); return;
+  }
+  const rows = (state.diagnostic.accounts || []).map(info => {
+    const chosen = state.draft.accountMode === 'all'
+      ? info.serves_model_ignoring_selection === true : state.draft.accounts.includes(info.account);
+    const reason = state.draft.accountMode === 'selected' && !chosen
+      && info.reason_ignoring_selection !== 'account_disabled'
+      && info.reason_ignoring_selection !== 'account_never_enabled'
+      ? 'not_selected_for_model' : info.reason_ignoring_selection;
+    const words = REASON_TEXT[reason] || (reason ? [reason, ''] : ['符合配置条件', '']);
+    const disabled = state.draft.accountMode === 'all';
+    const globalState = info.enabled ? '已启用'
+      : info.reason_ignoring_selection === 'account_never_enabled' ? '未启用' : '已停用';
+    return '<tr><td><label class="field"><input type="checkbox" data-rule-account="'
+      + escapeHtml(info.account) + '" aria-label="将 ' + escapeHtml(info.account) + ' 用于 '
+      + escapeHtml(state.model) + '"' + (chosen ? ' checked' : '') + (disabled ? ' disabled' : '')
+      + '><span class="mono">' + escapeHtml(info.account) + '</span></label>'
+      + (info.capability_known === false ? '<span class="verdict-why">能力未知 · 尚未发现，配置判断通配</span>' : '')
+      + '</td><td><span class="badge ' + (info.enabled ? 'ok' : 'trial') + '">'
+      + globalState + '</span></td><td><span class="verdict">' + escapeHtml(words[0])
+      + '</span>' + (words[1] ? '<span class="verdict-why">' + escapeHtml(words[1]) + '</span>' : '')
+      + '</td></tr>';
+  }).join('');
+  node.innerHTML = rows ? '<div class="table-wrap"><div class="table-scroll"><table id="ruleMatrix">'
+    + '<thead><tr><th>账户选择</th><th>全局状态 · 只读</th><th>首个判断结果</th></tr></thead><tbody>'
+    + rows + '</tbody></table></div></div>'
+    : '<div class="info-box">未配置 GHCP 账户；该模型仍受 Foundry 部署、权限与运行状态约束。</div>';
+  document.querySelectorAll('#ruleMatrix [data-rule-account]').forEach(box => {
+    box.addEventListener('change', renderRulePreview);
+  });
+  renderRulePreview(false);
+}
+function matrixSelection() {
+  return Array.from(document.querySelectorAll('#ruleMatrix [data-rule-account]'))
+    .filter(box => box.checked).map(box => box.dataset.ruleAccount);
+}
+function renderRulePreview(sync = true) {
+  const state = routeEditorState;
+  const node = document.getElementById('rulePreview');
+  if (!state.model || !state.draft) { node.textContent = '先选择一个模型。'; return; }
+  if (sync !== false) {
+    const focusedAccount = sync && sync.target && sync.target.dataset && sync.target.dataset.ruleAccount;
+    state.draft.providerChoice = document.getElementById('ruleProvider').value || '';
+    state.draft.messagesProviderChoice = document.getElementById('ruleMessagesProvider').value || '';
+    state.draft.messagesSecondChoice = document.getElementById('ruleMessagesSecond').value || '';
+    renderMessagesSecondOptions();
+    state.draft.accountMode = document.getElementById('ruleAccountMode').value || 'all';
+    state.draft.accounts = state.draft.accountMode === 'selected' ? matrixSelection() : [];
+    cancelRouteReview();
+    renderRuleAccounts();
+    if (focusedAccount) Array.from(document.querySelectorAll('#ruleMatrix [data-rule-account]'))
+      .find(box => box.dataset.ruleAccount === focusedAccount)?.focus?.();
+    return;
+  }
+  const base = state.baseline || routeBaseline(state.model);
+  const payload = routePayload();
+  state.dirty = !routeSameSet(payload.copilot_accounts, base.copilot_accounts || [])
+    || (state.draft.accountMode === 'selected' && !state.draft.accounts.length)
+    || (payload.providers !== undefined && JSON.stringify(payload.providers) !== JSON.stringify(base.providers || []));
+  const candidates = routeCandidates();
+  const invalid = state.draft.accountMode === 'selected' && !state.draft.accounts.length;
+  node.dataset.state = invalid || candidates?.length === 0 || candidates === null ? 'warn' : '';
+  node.textContent = invalid ? '请至少选择一个账户，或切换到「全部符合条件」。指定账户草稿无效。'
+    : candidates === null ? (state.diagnosticState === 'loading' ? '正在读取配置诊断，暂不能保存。' : '诊断读取未确认，请重试读取；暂不能保存。')
+    : (state.dirty ? '草稿估算候选' : '当前配置候选') + ' · ' + candidates.length + ' 个'
+      + (candidates.length ? '：' + candidates.join('、')
+        : ' · GHCP 无候选。Foundry 是否可用仍需检查部署、密钥权限与运行状态。');
+  document.getElementById('routeEditorState').textContent = state.diagnosticState === 'loading' ? '正在读取配置诊断…'
+    : state.diagnosticState === 'error' ? '读取失败 · 请重试'
+    : state.dirty ? '有未保存修改 · 当前已保存配置未被本页草稿修改' : '已读取配置 · 时点诊断';
+  document.getElementById('routeDirtyState').textContent = state.dirty ? '保存前查看差异' : '只修改当前模型';
+  document.getElementById('routeEditorFields').disabled = !routeDiagnosticReady() || keysInFlight;
+  document.getElementById('saveRule').disabled = !routeCanSave();
+  document.getElementById('resetRuleForm').disabled = !state.dirty || keysInFlight;
+  document.getElementById('restoreRoute').disabled = !routeDiagnosticReady() || keysInFlight;
+  const explicit = state.draft.providerChoice ? ['copilot', 'azure_openai'].includes(state.draft.providerChoice)
+    : (base.providers || []).some(provider => ['copilot', 'azure_openai'].includes(provider));
+  // 「清除会撤销放行」只有在回落后不再指向 Copilot/Azure 时才成立 —— config 基线
+  // 自己就可能开着这两个入口。判断用服务端算好的 reset_to，不在这里重算。
+  const resetKeepsOpen = !!(base.reset_to && base.reset_to.opens_claude_on_openai_entry_points);
+  document.getElementById('routeEntryImpact').textContent = /claude/i.test(state.model)
+    ? (explicit ? 'Responses / Chat：显式渠道偏好将开放此 Claude 模型。'
+        + (resetKeepsOpen ? '清除本模型规则后回落到配置基线，该基线仍指向 Copilot / Azure，入口保持开放。'
+          : '恢复整条默认会撤销放行。')
+      : 'Responses / Chat：未显式放行此 Claude 模型；仅改账户范围不会开放入口。')
+    : '此规则调整 OpenAI 风格入口的渠道顺序与 GHCP 账户范围。';
+  renderOrderPreview(); renderMessagesPaths();
+}
+function changeRouteAccountMode(mode) {
+  if (!routeEditorState.draft) return;
+  routeEditorState.draft.providerChoice = document.getElementById('ruleProvider').value || '';
+  routeEditorState.draft.messagesProviderChoice = document.getElementById('ruleMessagesProvider').value || '';
+  routeEditorState.draft.messagesSecondChoice = document.getElementById('ruleMessagesSecond').value || '';
+  routeEditorState.draft.accountMode = mode;
+  if (mode === 'selected' && !routeEditorState.draft.accounts.length) {
+    routeEditorState.draft.accounts = routeCandidates() || [];
+    if (!routeEditorState.draft.accounts.length) routeEditorState.draft.accounts =
+      (routeEditorState.diagnostic?.accounts || []).filter(a => a.serves_model_ignoring_selection).map(a => a.account);
+  }
+  if (mode === 'all') routeEditorState.draft.accounts = [];
+  cancelRouteReview(); syncRouteFields(); renderRuleAccounts();
+}
+function guardRouteNavigation() {
+  if (keysInFlight && routeEditorState.model) { say('routing', 'warn', '正在处理操作，请等待结果后再离开。'); return false; }
+  if (!routeEditorState.dirty) return true;
+  if (!confirm(routeEditorState.model + ' 有未保存的修改。放弃修改并离开？')) return false;
+  resetRuleForm(true); return true;
+}
+async function loadRuleIntoEditor(model) {
+  model = String(model || '').trim();
+  if (!model || model.length > 190 || !panelSession.authenticated || keysInFlight) return;
+  if (model !== routeEditorState.model && !guardRouteNavigation()) return;
+  if (model === routeEditorState.model && routeEditorState.dirty) return;
+  routeEditorState.model = model;
+  routeEditorState.baseline = routeCopy(routeBaseline(model));
+  routeEditorState.draft = routeDraftFrom(routeEditorState.baseline);
+  routeEditorState.dirty = false;
+  routeEditorState.review = null;
+  document.getElementById('routeAddPanel').hidden = true;
+  document.getElementById('routeEditor').hidden = false;
+  document.getElementById('routeEditorEmpty').hidden = true;
+  document.getElementById('routeEditorModel').textContent = model;
+  document.getElementById('ruleModelCustom').value = model;
+  document.getElementById('ruleModel').value = '';
+  syncRouteFields(); renderRoutingList();
+  switchSubtab('routing');
+  return refreshRoutingDiagnostic();
+}
+async function refreshRoutingDiagnostic(quiet) {
+  const model = currentRuleModel();
+  if (!model || !panelSession.authenticated) return null;
+  const epoch = panelEpoch;
+  const sequence = ++routeEditorState.requestSequence;
+  routeEditorState.diagnosticState = 'loading';
+  routeEditorState.diagnostic = routingDiagnostic = null;
+  cancelRouteReview(); renderRuleAccounts();
+  try {
+    let body;
+    try { body = await fetchJSON('/admin/model-routing/' + encodeURIComponent(model)); }
+    catch (error) {
+      if (error.status === 404 && !routingAccounts.length && routingLast) {
+        body = {...routeBaseline(model), accounts: [], no_copilot: true};
+      } else throw error;
+    }
+    if (!panelRequestCurrent(epoch) || sequence !== routeEditorState.requestSequence || model !== currentRuleModel()) return null;
+    if (body.model !== model || !Array.isArray(body.accounts)) throw new Error('诊断模型或账户数据不匹配。');
+    routeEditorState.diagnostic = routingDiagnostic = body;
+    routeEditorState.baseline = routeCopy(body);
+    routeEditorState.diagnosticState = 'ready';
+    if (!routeEditorState.dirty) routeEditorState.draft = routeDraftFrom(body);
+    renderRoutingForm(routingLast || {}); syncRouteFields(); renderRuleAccounts();
+    return body;
+  } catch (error) {
+    if (!panelRequestCurrent(epoch) || sequence !== routeEditorState.requestSequence || model !== currentRuleModel()) return null;
+    if (error.status === 401) { expirePanelSession(); return null; }
+    routeEditorState.diagnosticState = 'error';
+    routeEditorState.diagnostic = routingDiagnostic = null;
+    if (!quiet) say('routing', 'warn', '未能读取配置诊断：' + error.message + ' 请重试读取后再保存。');
+    renderRuleAccounts(); return null;
+  }
+}
+function resetRoutingState() {
+  routeEditorState.requestSequence++;
+  Object.assign(routeEditorState, {model: '', baseline: null, draft: null, dirty: false,
+    diagnosticState: 'idle', diagnostic: null, review: null, writeState: 'idle'});
+  routingDiagnostic = routingLast = null;
+  defaultOrder = []; defaultMessagesOrder = []; providerLabels = {}; routingAccounts = [];
+  for (const id of ['routeReview', 'ruleAccounts', 'routeEditorModel', 'routeEntryImpact', 'routeEditorState', 'routeDirtyState']) {
+    const node = document.getElementById(id); node.innerHTML = ''; node.textContent = '';
+  }
+  document.getElementById('routeEditor').hidden = true;
+  document.getElementById('routeReview').hidden = true;
+  document.getElementById('routeAddPanel').hidden = true;
+  document.getElementById('routeEditorEmpty').hidden = false;
+}
+function resetRuleForm(silent) {
+  if (!routeEditorState.baseline) return;
+  routeEditorState.draft = routeDraftFrom(routeEditorState.baseline);
+  routeEditorState.dirty = false;
+  cancelRouteReview(); syncRouteFields(); renderRuleAccounts();
+  if (!silent) { const node = feedback('routing'); if (node) node.hidden = true; }
+}
+function renderRoutingForm(payload) {
+  routingAccounts = payload.copilot_accounts_available || [];
+  defaultOrder = payload.default_openai_order || [];
+  defaultMessagesOrder = payload.default_messages_order || [];
+  providerLabels = payload.provider_labels || {};
+  const select = document.getElementById('ruleModel');
+  const keep = select.value;
+  select.innerHTML = '<option value="">从模型目录选择</option>' + (payload.known_models || [])
+    .map(m => '<option value="' + escapeHtml(m) + '">' + escapeHtml(m) + '</option>').join('');
+  select.value = keep;
+  const baseline = routeEditorState.baseline;
+  // Each surface offers **its own** providers. Building both from
+  // default_openai_order left the messages surface unconfigurable: its only
+  // «Foundry» was azure_openai, which that surface filters out.
+  const orderOptions = (node, providers, effective) => {
+    node.innerHTML = '<option value="">保持当前顺序'
+      + (baseline ? '（' + escapeHtml((effective || providers).map(providerLabel).join(' → ')) + '）' : '')
+      + '</option>' + providers.map(p => '<option value="' + escapeHtml(p) + '">'
+        + escapeHtml(providerLabel(p)) + ' 优先</option>').join('');
+  };
+  orderOptions(document.getElementById('ruleProvider'), defaultOrder,
+    baseline && baseline.effective_openai_order);
+  orderOptions(document.getElementById('ruleMessagesProvider'), defaultMessagesOrder,
+    baseline && baseline.effective_messages_order);
+  syncRouteFields(); renderOrderPreview(); renderMessagesPaths();
+}
+function renderRoutingList() {
+  if (!routingLast) return;
+  const query = (document.getElementById('routeSearch').value || '').trim().toLowerCase();
+  const preferences = routingLast.preferences || [];
+  const configured = new Set(preferences.map(p => p.model));
+  const item = p => '<button type="button" class="route-model'
+    + (p.model === currentRuleModel() ? ' selected' : '') + '" data-edit-route="' + escapeHtml(p.model)
+    + '" aria-pressed="' + (p.model === currentRuleModel()) + '"><strong>' + escapeHtml(p.model)
+    + '</strong><span>' + (p.inherited ? '继承默认' : escapeHtml((p.effective_openai_order || []).map(providerLabel).join(' → ')))
+    + '</span><small>' + (p.inherited ? '未设模型规则' : p.copilot_candidates_empty ? 'GHCP 无配置候选'
+      : 'GHCP 配置候选 ' + (p.effective_copilot_accounts || []).length + ' 个')
+    // 来自 ConfigMap 的 model_routing 基线，而不是存储里的行。不标出来会让人
+    // 以为它已经保存过，而它在策略库不可达时恰好是唯一还在生效的那一层。
+    + (!p.inherited && (p.providers_source === 'config' || p.copilot_accounts_source === 'config')
+      ? ' · 配置基线' : '') + '</small></button>';
+  const rows = preferences.filter(p => p.model.toLowerCase().includes(query));
+  const defaults = (routingLast.known_models || []).filter(m => !configured.has(m) && m.toLowerCase().includes(query));
+  document.getElementById('routingContent').innerHTML = '<div id="routingTable">'
+    + (rows.map(item).join('') || '<p class="route-list-note">' + (query ? '没有匹配的生效规则。' : '尚无自定义规则。') + '</p>')
+    + (defaults.length ? '<details class="route-defaults"' + (!preferences.length || query ? ' open' : '')
+      + '><summary>目录模型 · 继承默认（' + defaults.length + '）</summary>'
+      + defaults.map(model => item({model, inherited: true})).join('') + '</details>' : '')
+    + '<p class="route-list-note">默认：' + escapeHtml(defaultOrder.map(providerLabel).join(' → ')) + '</p></div>';
+  document.querySelectorAll('#routingTable [data-edit-route]').forEach(button => {
+    button.addEventListener('click', () => loadRuleIntoEditor(button.dataset.editRoute));
+  });
+}
+function renderRouting(payload) {
+  routingLast = payload;
+  renderPolicyState(payload.policy);
+  renderRoutingForm(payload); renderRoutingList();
+}
+function cancelRouteReview() {
+  routeEditorState.review = null;
+  const node = document.getElementById('routeReview'); node.hidden = true; node.innerHTML = '';
+}
+function renderRouteReview(type) {
+  const state = routeEditorState;
+  const base = state.baseline;
+  const resetting = type === 'reset';
+  const payload = resetting ? {copilot_accounts: [], providers: []} : routePayload();
+  // 清除后回到的是**基线**，不一定是默认顺序 —— ConfigMap 的 model_routing 可以
+  // 为这个模型声明一条，那时「恢复默认」落在那条上。`reset_to` 由服务端用与生效
+  // 顺序同一个折算算出；在这里重算一遍就会在有基线的模型上给出另一个答案，而这
+  // 张表正是运维下决心前唯一逐行核对的地方。
+  const resetTo = (base && base.reset_to) || {};
+  const resetToBaseline = resetTo.source === 'config';
+  const order = resetting ? (resetTo.effective_openai_order || defaultOrder) : routeOrder();
+  const messagesOrder = resetting ? (resetTo.effective_messages_order || defaultMessagesOrder)
+    : routeMessagesOrder();
+  const shownAccounts = resetting ? (resetTo.copilot_accounts || []) : payload.copilot_accounts;
+  const sourceTag = segment => base && base[segment] === 'config' ? '（配置基线）' : '';
+  const claude = /claude/i.test(state.model);
+  const opening = !resetting && claude && payload.providers?.some(provider => ['copilot', 'azure_openai'].includes(provider))
+    && !(base.providers || []).some(provider => ['copilot', 'azure_openai'].includes(provider));
+  const zero = !resetting && routeCandidates()?.length === 0;
+  const risk = resetting || opening || zero;
+  state.review = {type, model: state.model, payload: routeCopy(payload), risk,
+    epoch: panelEpoch, sequence: state.requestSequence};
+  const accountsText = accounts => accounts.length ? accounts.join('、') : '全部符合条件账户';
+  const node = document.getElementById('routeReview');
+  node.hidden = false;
+  node.innerHTML = '<h4>' + (resetting ? (resetToBaseline ? '清除规则 · 回到配置基线' : '恢复整条规则默认')
+    : '确认本模型变更') + '</h4><p class="scope-note">'
+    + escapeHtml(state.model) + ' · 不修改任何账户的全局启用状态</p><div class="table-scroll"><table><thead><tr><th>设置</th>'
+    // 「当前生效」而不是「当前已保存」：一条规则可以来自 config 基线而根本没有
+    // 存储记录，把它说成已保存会让人去找一行不存在的数据库行。
+    + '<th>当前生效</th><th>拟提交</th></tr></thead><tbody><tr><td>渠道顺序 · OpenAI 面</td><td>'
+    + escapeHtml((base.effective_openai_order || defaultOrder).map(providerLabel).join(' → '))
+    + sourceTag('providers_source') + '</td><td>'
+    + escapeHtml(order.map(providerLabel).join(' → '))
+    + (resetting ? (resetToBaseline ? '（配置基线）' : '（默认）') : payload.providers ? '（显式）' : '（保持）')
+    // 两个面存的是同一份偏好，但生效顺序各自过滤 —— 只列一面会让另一面的改动
+    // 在确认环节完全不可见，而这里正是运维唯一会逐行核对的地方。
+    + '</td></tr><tr><td>渠道顺序 · Messages 面</td><td>'
+    + escapeHtml((base.effective_messages_order || defaultMessagesOrder).map(providerLabel).join(' → '))
+    + sourceTag('providers_source') + '</td><td>'
+    + escapeHtml(messagesOrder.map(providerLabel).join(' → '))
+    + (resetting ? (resetToBaseline ? '（配置基线）' : '（默认）') : payload.providers ? '（显式）' : '（保持）')
+    + '</td></tr><tr><td>账户范围</td><td>' + escapeHtml(accountsText(base.copilot_accounts || []))
+    + sourceTag('copilot_accounts_source') + '</td><td>' + escapeHtml(accountsText(shownAccounts))
+    + '</td></tr></tbody></table></div>'
+    + (resetting ? '<p class="route-warning">'
+      + (resetToBaseline ? '清除本模型的已保存规则后回到配置基线（ConfigMap 的 model_routing），'
+        + '上表「拟提交」就是回落后的结果，不是空规则。'
+        : '同时清除渠道偏好与账户限定。')
+      // 基线自己可能仍指向 Copilot/Azure，那时这两个入口不会关闭 —— 由服务端
+      // 按回落后的 provider 判定，不在这里重算一遍。
+      + (claude && !resetTo.opens_claude_on_openai_entry_points
+        ? '该 Claude 模型的 Responses / Chat 入口将关闭。'
+        : claude ? '回落后的渠道仍指向 Copilot / Azure，Responses / Chat 入口保持开放。'
+        : resetToBaseline ? '' : '这不是仅清除渠道偏好。') + '</p>' : '')
+    + (opening ? '<p class="route-warning">将显式开放此 Claude 模型的 Responses / Chat。Messages 面不受此影响，它的顺序见上一行。裸 claude-* 按 GHCP 分档参考价估算，与 ADB 的公开 API 参考计价不同。</p>' : '')
+    + (zero ? '<p class="route-warning">GHCP 配置候选为 0；Foundry 的部署、密钥权限与可用性未在此验证。</p>' : '')
+    + (risk ? '<label class="route-option"><input type="checkbox" id="routeRiskAck">我已了解上述影响</label>' : '')
+    + '<div class="rule-row route-review-actions"><button class="btn" id="cancelRouteReview" type="button">返回编辑</button>'
+    + '<button class="btn btn-primary" id="confirmRouteSave" type="button"' + (risk ? ' disabled' : '') + '>'
+    + (resetting ? (resetToBaseline ? '确认清除并回到基线' : '确认恢复整条默认') : '确认保存') + '</button></div>';
+  document.getElementById('cancelRouteReview').addEventListener('click', cancelRouteReview);
+  document.getElementById('confirmRouteSave').addEventListener('click', confirmRouteSave);
+  if (risk) document.getElementById('routeRiskAck').addEventListener('change', event => {
+    document.getElementById('confirmRouteSave').disabled = !event.target.checked;
+  });
+  node.scrollIntoView?.({block: 'nearest', behavior: 'smooth'});
+}
+async function saveRule() {
+  renderRulePreview();
+  if (!panelReady('routing') || !routeCanSave()) {
+    if (!routeDiagnosticReady()) say('routing', 'warn', '请先读取并确认当前模型的诊断，再保存。');
+    return;
+  }
+  renderRouteReview('save');
+}
+async function clearRouting(model) {
+  if (keysInFlight || !panelReady('routing')) return;
+  if (model !== currentRuleModel()) await loadRuleIntoEditor(model);
+  if (model !== currentRuleModel() || !routeDiagnosticReady()) return;
+  renderRouteReview('reset');
+}
+function routeMatchesSnapshot(snapshot, review, baseline) {
+  const providers = review.type === 'reset' ? [] : review.payload.providers || baseline.providers || [];
+  return JSON.stringify(snapshot.providers || []) === JSON.stringify(providers)
+    && routeSameSet(snapshot.copilot_accounts || [], review.payload.copilot_accounts);
+}
+async function confirmRouteSave() {
+  const state = routeEditorState;
+  const review = state.review;
+  if (!review || keysInFlight || !panelReady('routing') || review.model !== state.model
+      || review.epoch !== panelEpoch || review.sequence !== state.requestSequence
+      || !routeDiagnosticReady() || (review.risk && !document.getElementById('routeRiskAck').checked)) return;
+  if (review.type !== 'reset' && !routeCanSave()) return;
+  const epoch = panelEpoch;
+  const baseline = routeCopy(state.baseline);
+  const model = review.model;
+  const path = '/admin/model-routing/' + encodeURIComponent(model);
+  keysInFlight = true; state.writeState = 'pending';
+  document.getElementById('confirmRouteSave').disabled = true;
+  renderRulePreview(false);
+  say('routing', 'pending', '正在提交 ' + model + '，随后读回实际状态…');
+  let acknowledged = false;
+  let writeError = null;
+  try {
+    try {
+      await fetchJSON(path, review.type === 'reset' ? {method: 'DELETE'}
+        : {method: 'PUT', headers: {'content-type': 'application/json'}, body: JSON.stringify(review.payload)});
+      acknowledged = true;
+    } catch (error) { writeError = error; }
+    if (!panelRequestCurrent(epoch) || state.model !== model) return;
+    if (writeError?.status === 401) { expirePanelSession(); return; }
+    // One management mutation only. A missing ACK or a sequential storage failure
+    // is reconciled with read-only requests, never an automatic write replay.
+    let actual = null;
+    try {
+      const value = await fetchJSON(path);
+      if (value.model !== model || !Array.isArray(value.accounts)) throw new Error('读回数据不匹配');
+      actual = value;
+    } catch (error) {
+      if (!panelRequestCurrent(epoch)) return;
+      if (error.status === 401) { expirePanelSession(); return; }
+    }
+    if (!panelRequestCurrent(epoch) || state.model !== model) return;
+    cancelRouteReview();
+    if (actual) {
+      const matches = routeMatchesSnapshot(actual, review, baseline);
+      state.baseline = routeCopy(actual);
+      state.diagnostic = routingDiagnostic = actual;
+      state.diagnosticState = 'ready';
+      state.draft = routeDraftFrom(actual); state.dirty = false;
+      state.writeState = matches ? 'confirmed' : 'partial';
+      say('routing', matches && !actual.copilot_candidates_empty ? 'success' : 'warn', (acknowledged ? '服务已确认写入；' : '写入响应未确认；')
+        + (writeError?.status ? '服务返回 HTTP ' + writeError.status + (writeError.code ? '（' + writeError.code + '）' : '') + '；' : '')
+        + (matches ? '读回已核对 ' + model + (review.type === 'reset' ? ' 的整条默认规则。' : ' 的实际配置。')
+          : '读回实际状态与拟提交不一致，可能部分写入。请检查当前配置后再操作。')
+        + (actual.copilot_candidates_empty ? ' GHCP 无配置候选；Foundry 可用性仍需独立检查。' : ''));
+      renderPolicyState(actual.policy);
+      renderRoutingForm(routingLast || {}); syncRouteFields(); renderRuleAccounts();
+    } else {
+      state.diagnosticState = 'error'; state.diagnostic = routingDiagnostic = null;
+      state.writeState = 'unknown';
+      say('routing', 'warn', (acknowledged ? '服务已确认写入，但读回失败；' : '写入与读回均未确认；')
+        + (writeError?.status ? '服务返回 HTTP ' + writeError.status + (writeError.code ? '（' + writeError.code + '）' : '') + '；' : '')
+        + '结果未知，需确认实际状态。未自动重试写入，请先重试读取。');
+      renderRuleAccounts();
+    }
+    // Refresh the catalogue independently; it cannot turn an unknown model
+    // readback into a success, nor erase a partially applied result.
+    try {
+      const payload = await fetchJSON('/admin/model-routing');
+      if (panelRequestCurrent(epoch) && state.model === model) renderRouting(payload);
+    } catch (error) {
+      if (panelRequestCurrent(epoch) && error.status === 401) expirePanelSession();
+    }
+  } finally {
+    keysInFlight = false;
+    if (panelRequestCurrent(epoch)) renderRulePreview(false);
+  }
+}
+
+// ---------- Panel password ----------
+// A verifier is stored, never the password: this one is only ever compared
+// against, so a one-way hash is strictly better than the AES sealing used for
+// upstream credentials (those have to be replayed upstream). Consequence worth
+// stating out loud: forgetting it is unrecoverable, and the way back in is an
+// LB API Key.
+async function changePanelPassword() {
+  const current = document.getElementById('pwCurrent');
+  const next = document.getElementById('pwNew');
+  const repeat = document.getElementById('pwRepeat');
+  const clearFields = () => { current.value = ''; next.value = ''; repeat.value = ''; };
+  if (keysInFlight) { clearFields(); return; }
+  if (!panelReady('panel')) { clearFields(); return; }
+  if (!next.value) { say('panel', 'error', '请输入新密码。'); return; }
+  if (next.value !== repeat.value) {
+    say('panel', 'error', '两次输入的新密码不一致。');
+    return;
+  }
+  // Mirror the server's floor so an obvious miss costs no round trip. Counts
+  // characters, matching the gateway — not bytes, which is what
+  // `kubectl describe secret` reports.
+  if (Array.from(next.value).length < 12) {
+    say('panel', 'error', '新密码至少 12 个字符（是字符数，不是字节数）。');
+    return;
+  }
+  const epoch = panelEpoch;
+  if (!confirm('更改面板密码。其他会话会立即失效，你自己这条保留。\n\n'
+      + '存储的是单向验证器，忘记无法恢复（回头路是用 LB API Key 解锁后重设）。\n'
+      + '多副本下只对当前副本立即生效，其余副本重启前仍认环境变量里的旧密码。\n\n确认继续？')) { clearFields(); return; }
+  keysInFlight = true;
+  say('panel', 'pending', '正在更改…');
+  try {
+    const body = {new_password: next.value};
+    if (current.value) body.current_password = current.value;
+    const result = await fetchJSON('/admin/panel-password',
+      {method: 'PUT', headers: {'content-type': 'application/json'},
+       body: JSON.stringify(body)});
+    if (!panelRequestCurrent(epoch)) return;
+    say('panel', 'success', '密码已更改，其他会话已失效。当前来源：'
+      + (result.password_source === 'store' ? '存储的覆盖值' : result.password_source)
+      + '。请同步更新 Secret，否则其他副本重启后会回到旧密码。');
+    await refreshPanelSession();
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401 && error.code !== 'invalid_panel_password') { expirePanelSession(); return; }
+    say('panel', 'error',
+      error.status === 401 && error.code === 'invalid_panel_password' ? '当前密码不正确。'
+      : error.status === 429 ? '尝试过于频繁，已临时锁定 —— 退避期内正确密码也会被拒，请稍后再试。'
+      : error.status === 400 ? '未能更改：' + error.message
+      : error.status === 503 && error.code === 'policy_store_unavailable' ? '未配置策略存储，无法在页面上改密码；请改环境变量。'
+      : error.status === 503 && error.code === 'policy_write_failed' ? '策略存储写入失败，未能确认密码更改结果，请重新读取密码来源后核对。'
+      : '未能确认更改结果，请重新读取密码来源后核对：' + error.message);
+  } finally {
+    // None of the three fields keeps its value past this one request.
+    current.value = ''; next.value = ''; repeat.value = ''; keysInFlight = false;
+  }
+}
+
+async function clearPanelPassword() {
+  const current = document.getElementById('pwClearCurrent');
+  if (keysInFlight) { current.value = ''; return; }
+  if (!panelReady('panel')) { current.value = ''; return; }
+  const epoch = panelEpoch;
+  if (!confirm('清除存储的面板密码，回落到环境变量 LB_DASHBOARD_PASSWORD。\n\n'
+      + '环境变量也没配时，面板登录将整体不可用（届时只能用 LB API Key 解锁）。\n\n确认继续？')) { current.value = ''; return; }
+  keysInFlight = true;
+  say('panel', 'pending', '正在清除…');
+  try {
+    const body = current.value ? {current_password: current.value} : {};
+    const result = await fetchJSON('/admin/panel-password',
+      {method: 'DELETE', headers: {'content-type': 'application/json'},
+       body: JSON.stringify(body)});
+    if (!panelRequestCurrent(epoch)) return;
+    say('panel', result.configured ? 'success' : 'warn',
+      result.configured
+        ? '已清除存储的密码，现在用环境变量里的那一份。'
+        : '已清除存储的密码，且环境变量未配置 —— 面板密码登录现在不可用，只能用 LB API Key 解锁。');
+    await refreshPanelSession();
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401 && error.code !== 'invalid_panel_password') { expirePanelSession(); return; }
+    say('panel', 'error',
+      error.status === 401 && error.code === 'invalid_panel_password' ? '当前密码不正确。'
+      : error.status === 429 ? '尝试过于频繁，已临时锁定，请稍后再试。'
+      : error.status === 400 ? '未能清除：' + error.message
+      : error.status === 503 && error.code === 'policy_store_unavailable' ? '未配置策略存储，无法在页面上清除密码覆盖值；请核对环境变量配置。'
+      : error.status === 503 && error.code === 'policy_write_failed' ? '策略存储写入失败，未能确认密码清除结果，请重新读取密码来源后核对。'
+      : '未能确认清除结果，请重新读取密码来源后核对：' + error.message);
+  } finally { current.value = ''; keysInFlight = false; }
+}
+
+// ---------- Upstream credentials ----------
+// The entered credential travels with one request and is cleared in finally,
+// exactly like the LB API Key fields. Nothing here ever renders plaintext.
+let deviceHandle = null;
+
+function syncCredentialFields() {
+  const provider = document.getElementById('credProvider').value;
+  const needsBase = provider !== 'copilot';
+  const usesDeployments = provider === 'azure_openai';
+  document.getElementById('credApiBaseField').hidden = !needsBase;
+  document.getElementById('credDeploymentsField').hidden = !usesDeployments;
+  document.getElementById('credApiBase').required = needsBase;
+  document.getElementById('credApiBase').disabled = !needsBase;
+  document.getElementById('credDeployments').disabled = !usesDeployments;
+  document.getElementById('credentialDeviceFlow').hidden = provider !== 'copilot';
+}
+
+function renderCredentials(payload) {
+  const store = payload.store || {};
+  const keyBox = store.key === 'present'
+    ? '<div class="info-box" data-state="ok">封装密钥已配置（指纹 ' + escapeHtml(String(store.key_fingerprint || '')) + '）。</div>'
+    : '<div class="info-box" data-state="warn">未配置 <code>LB_CREDENTIAL_KEY</code>，录入功能不可用 —— 不会退化为存明文。</div>';
+  const warn = store.unopenable
+    ? '<div class="info-box" data-state="warn">有 ' + escapeHtml(String(store.unopenable))
+      + ' 条凭据无法用当前密钥解开，其端点不会被创建。</div>'
+    : '';
+  const rows = (payload.credentials || []).map(c => {
+    const state = {ok: '可用', no_key: '缺密钥', sealed_with_other_key: '由另一把密钥封装'}[c.key_state] || c.key_state;
+    const v = c.validation || {};
+    const count = v.model_count != null ? '（' + escapeHtml(String(v.model_count)) + ' 个模型）' : '';
+    const verdict = v.ok === true ? '<span class="badge ok">通过' + count + '</span>'
+      : v.ok === false ? '<span class="badge open">失败</span><span class="ops-identity">' + escapeHtml(String(v.reason || v.status || '')) + '</span>'
+      : '<span class="badge">未校验</span>';
+    const labels = {databricks: 'ADB', copilot: 'GHCP', azure_openai: 'Foundry'};
+    return '<tr><td><strong>' + escapeHtml(c.account) + '</strong><span class="ops-identity">指纹 <code>'
+      + escapeHtml(String(c.secret_fingerprint || '')) + '</code></span></td><td>' + escapeHtml(labels[c.provider] || c.provider) + '</td>'
+      + '<td>' + verdict + '</td>'
+      + '<td><span class="badge ' + (c.active ? 'ok' : 'trial') + '">' + (c.active ? '已生效' : '待重启生效')
+      + '</span><span class="ops-identity">封装密钥：' + escapeHtml(state) + '</span></td>'
+      + '<td><button class="btn" type="button" data-revalidate="' + escapeHtml(c.provider + '/' + c.account) + '">重新校验</button>'
+      + ' <button class="btn btn-danger" type="button" data-delcred="' + escapeHtml(c.provider + '/' + c.account) + '">删除</button></td></tr>';
+  }).join('');
+  document.getElementById('credentialsContent').innerHTML = keyBox + warn + (rows
+    ? '<div class="table-wrap"><div class="table-scroll"><table id="credentialsTable"><thead><tr><th>账户 / 凭据指纹</th><th>Provider</th><th>校验结果</th><th>加载状态</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div><div class="ops-caption">页面不显示凭据明文。新增或删除的运行效果需要滚动重启；校验结果是时点结果。</div></div>'
+    : '<div class="info-box">尚未录入任何上游凭据。</div>');
+  document.querySelectorAll('#credentialsTable [data-revalidate]').forEach(b => {
+    b.addEventListener('click', () => credentialAction(b.dataset.revalidate, 'validate'));
+  });
+  document.querySelectorAll('#credentialsTable [data-delcred]').forEach(b => {
+    b.addEventListener('click', () => credentialAction(b.dataset.delcred, 'delete'));
+  });
+}
+
+async function submitCredential() {
+  const secretField = document.getElementById('credSecret');
+  if (keysInFlight) { secretField.value = ''; return; }
+  if (!panelReady('credentials')) { secretField.value = ''; return; }
+  const status = feedback('credentials');
+  const provider = document.getElementById('credProvider').value;
+  const account = document.getElementById('credAccount').value.trim();
+  const secret = secretField.value;
+  const apiBase = provider !== 'copilot' ? document.getElementById('credApiBase').value.trim() : '';
+  const deployments = provider === 'azure_openai' ? document.getElementById('credDeployments').value.split(',')
+    .map(s => s.trim()).filter(Boolean) : [];
+  status.hidden = false;
+  if (!account || !secret) {
+    status.dataset.state = 'error'; status.textContent = '请填写账户名与凭据。'; return;
+  }
+  if (provider !== 'copilot' && !apiBase) {
+    status.dataset.state = 'error'; status.textContent = 'ADB 与 Foundry 需要填 api_base。'; return;
+  }
+  const epoch = panelEpoch;
+  if (!confirm('录入 ' + provider + ' / ' + account + '。凭据会先向上游校验，通过后封装入库；生效需一次滚动重启。确认继续？')) {
+    secretField.value = ''; return;
+  }
+  const meta = {};
+  if (apiBase) meta.api_base = apiBase;
+  if (deployments.length) meta.deployments = deployments;
+  keysInFlight = true;
+  status.dataset.state = 'pending'; status.textContent = '正在向上游校验…';
+  try {
+    await fetchJSON('/admin/credentials/' + encodeURIComponent(provider) + '/' + encodeURIComponent(account),
+      {method: 'PUT', headers: {'content-type': 'application/json'},
+       body: JSON.stringify({secret, meta})});
+    if (!panelRequestCurrent(epoch)) return;
+    status.dataset.state = 'success';
+    status.textContent = '已录入 ' + provider + '/' + account + '，校验通过。生效需一次滚动重启。';
+    await reloadPanel('/admin/credentials');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    status.dataset.state = 'error';
+    status.textContent = error.status === 401 ? '会话无效，请重新解锁。'
+      : error.status === 409 ? '该账户名已在配置里声明，请改名或移除配置项，避免静默遮蔽。'
+      : '未能确认录入结果，请重新读取凭据列表后核对：' + error.message;
+  } finally {
+    // The credential must not linger in the DOM after one submission — this one
+    // is a *upstream* secret and keeps the one-request contract regardless of
+    // the panel key being held.
+    secretField.value = ''; keysInFlight = false;
+  }
+}
+
+async function credentialAction(id, action) {
+  if (keysInFlight) return;
+  const status = feedback('credentials');
+  if (!panelReady('credentials')) return;
+  const epoch = panelEpoch;
+  const [provider, account] = id.split('/');
+  if (action === 'delete' && !confirm('删除 ' + id + ' 的凭据。已生效的端点要到下次重启才消失。确认继续？')) return;
+  keysInFlight = true;
+  status.hidden = false; status.dataset.state = 'pending';
+  status.textContent = action === 'delete' ? '正在删除…' : '正在重新校验…';
+  const path = '/admin/credentials/' + encodeURIComponent(provider) + '/' + encodeURIComponent(account)
+    + (action === 'validate' ? '/validate' : '');
+  try {
+    const result = await fetchJSON(path, {method: action === 'delete' ? 'DELETE' : 'POST'});
+    if (!panelRequestCurrent(epoch)) return;
+    status.dataset.state = 'success';
+    status.textContent = action === 'delete'
+      ? (id + ' 已删除，端点到下次重启才消失。')
+      : (id + ' 校验' + (result.validation && result.validation.ok ? '通过' : '失败') + '。');
+    await reloadPanel('/admin/credentials');
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    status.dataset.state = 'error';
+    status.textContent = '未能确认操作结果，请重新读取凭据列表后核对：' + error.message;
+  } finally { keysInFlight = false; }
+}
+
+async function startDeviceFlow() {
+  if (keysInFlight) return;
+  const status = document.getElementById('deviceStatus');
+  status.dataset.state = 'error'; status.hidden = false;
+  if (!panelReady('credentials')) {
+    status.textContent = '请先解锁本页。'; return;
+  }
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  status.dataset.state = 'pending'; status.textContent = '正在向 GitHub 申请验证码…';
+  try {
+    const result = await fetchJSON('/admin/credentials/copilot/device/start',
+      {method: 'POST'});
+    if (!panelRequestCurrent(epoch)) return;
+    deviceHandle = result.handle;
+    status.dataset.state = 'success';
+    status.textContent = '请在浏览器打开 ' + result.verification_uri + ' 并输入验证码 '
+      + result.user_code + '（' + result.expires_in + ' 秒内有效），授权后点「我已授权，检查一次」。';
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    status.dataset.state = 'error';
+    status.textContent = error.status === 401 ? '会话无效，请重新解锁。' : '未能启动：' + error.message;
+  } finally { keysInFlight = false; }
+}
+
+async function pollDeviceFlow() {
+  if (keysInFlight) return;
+  const status = document.getElementById('deviceStatus');
+  const account = document.getElementById('deviceAccount').value.trim();
+  status.hidden = false;
+  if (!deviceHandle) { status.dataset.state = 'error'; status.textContent = '请先开始 device flow。'; return; }
+  if (!account) { status.dataset.state = 'error'; status.textContent = '请填写要存成的 GHCP 账户名。'; return; }
+  if (!panelReady('credentials')) {
+    status.textContent = '请先解锁本页。'; return;
+  }
+  const epoch = panelEpoch;
+  keysInFlight = true;
+  status.dataset.state = 'pending'; status.textContent = '正在检查授权状态…';
+  try {
+    const result = await fetchJSON('/admin/credentials/copilot/device/poll',
+      {method: 'POST', headers: {'content-type': 'application/json'},
+       body: JSON.stringify({handle: deviceHandle, account})});
+    if (!panelRequestCurrent(epoch)) return;
+    if (result.pending) {
+      status.dataset.state = 'pending';
+      status.textContent = '尚未授权完成，请在浏览器完成后再检查（建议间隔 ' + (result.interval || 5) + ' 秒）。';
+    } else {
+      deviceHandle = null;
+      status.dataset.state = 'success';
+      status.textContent = '已录入 copilot/' + account + '，校验通过。生效需一次滚动重启。';
+      await reloadPanel('/admin/credentials');
+    }
+  } catch (error) {
+    if (!panelRequestCurrent(epoch)) return;
+    if (error.status === 401) { expirePanelSession(); return; }
+    status.dataset.state = 'error';
+    if (error.status === 410) { deviceHandle = null; status.textContent = '授权窗口已过期，请重新开始。'; }
+    else status.textContent = error.status === 401 ? '会话无效，请重新解锁。' : '未完成：' + error.message;
+  } finally { keysInFlight = false; }
 }
 
 // ---------- Refresh ----------
@@ -906,6 +2959,84 @@ async function refresh(force = false) {
     } else {
       azContent.innerHTML = '<div class="info-box">未配置 Azure OpenAI 渠道。配置完成并重启服务后，此页将显示对应端点。</div>';
       azContent.dataset.built = '';
+    }
+
+    // Foundry Claude section (Anthropic Messages face of the same Azure resource)
+    const fdyContent = document.getElementById('foundryContent');
+    if (d.azure_anthropic) {
+      if (!fdyContent.dataset.built) {
+        fdyContent.innerHTML =
+          '<div class="info-box">Foundry 按 <strong>CCU</strong>（Claude Consumption Unit）计量，'
+          + '既不是 Anthropic 公开 per-token 价也不是 GHCP 分档价，所以本页<strong>不报费用</strong>'
+          + ' —— 那是未知而不是零。Token 数仍然展示，但不能当作计费依据。</div>' +
+          '<div class="global-grid" id="foundryGlobalGrid"></div>' +
+          '<div class="grid-2">' +
+          '<div class="chart-card"><h3>模型 Token 分布</h3><div class="canvas-wrap"><canvas id="foundryModelChart"></canvas></div></div>' +
+          '<div class="chart-card"><h3>端点平均响应耗时 · ms</h3><div class="canvas-wrap"><canvas id="foundryLatencyChart"></canvas></div></div>' +
+          '</div>' +
+          '<h2 class="section-title">Foundry Claude 端点 <small style="color:var(--text-tertiary)">（deployment 名即该渠道收到的模型名）</small></h2>' +
+          '<div class="table-wrap"><div class="table-scroll"><table>' +
+          '<thead><tr><th>端点</th><th>熔断状态</th><th>进行中</th><th>请求数</th><th>错误率</th><th>平均耗时</th><th>Token 合计</th><th>Deployments</th></tr></thead>' +
+          '<tbody id="foundryEndpointBody"></tbody>' +
+          '</table></div></div>' +
+          '<h2 class="section-title">模型用量</h2>' +
+          '<div class="table-wrap"><div class="table-scroll"><table>' +
+          '<thead><tr><th>模型</th><th>请求数</th><th>输入</th><th>输出</th><th>缓存写入</th><th>缓存读取</th><th>Token 合计</th></tr></thead>' +
+          '<tbody id="foundryModelBody"></tbody>' +
+          '</table></div></div>';
+        fdyContent.dataset.built = '1';
+      }
+      // Cost KPI filtered out deliberately: see the CCU note above.
+      const FOUNDRY_KPIS = KPI_DEFS.filter(k => k.key !== 'estimated_total_cost_usd');
+      // Own id prefix: sharing 'kpi-azure' would make getElementById hand these
+      // numbers to the Azure panel's nodes, leaving this tab on «—».
+      renderKpiGrid('foundryGlobalGrid', FOUNDRY_KPIS, d.azure_anthropic.global, 'kpi-foundry');
+      const fdyBody = document.getElementById('foundryEndpointBody');
+      const fdySeen = new Set();
+      (d.azure_anthropic.endpoints || []).forEach(e => {
+        const rowId = 'foundry-row-' + e.name;
+        fdySeen.add(rowId);
+        let tr = document.getElementById(rowId);
+        const isAlert = e.circuit_open || (e.error_rate || 0) > 5;
+        const barColor = errBarColor(+e.error_rate || 0);
+        const barWidth = Math.max(0, Math.min(100, +e.error_rate || 0));
+        const rowHtml =
+          '<td data-label="Name"><strong>' + escapeHtml(e.name) + '</strong></td>' +
+          '<td data-label="Status">' + circuitBadge(e) + '</td>' +
+          '<td data-label="Active" class="mono">' + fmt(e.active_requests) + '</td>' +
+          '<td data-label="Total" class="mono">' + fmt(e.total_requests) + '</td>' +
+          '<td data-label="Error Rate"><span class="err-rate"><span class="bar"><span style="width:' + barWidth + '%;background:' + barColor + '"></span></span><span class="mono">' + fmtPct(e.error_rate) + '</span></span></td>' +
+          '<td data-label="Avg Latency" class="mono">' + fmtMs(e.avg_response_time_ms) + '</td>' +
+          '<td data-label="Token 合计" class="mono">' + fmt(e.total_tokens) + '</td>' +
+          '<td data-label="Deployments">' + (e.deployments || []).map(x => '<span class="deployments-tag">' + escapeHtml(x) + '</span>').join('') + '</td>';
+        if (!tr) {
+          tr = document.createElement('tr');
+          tr.id = rowId;
+          tr.className = 'row';
+          tr.innerHTML = rowHtml;
+          fdyBody.appendChild(tr);
+        } else { tr.innerHTML = rowHtml; }
+        tr.classList.toggle('alert', isAlert);
+      });
+      Array.from(fdyBody.children).forEach(tr => { if (!fdySeen.has(tr.id)) tr.remove(); });
+      const fdyModels = aggregateModels(d.azure_anthropic.endpoints);
+      renderModelTable('foundryModelBody', fdyModels, false);
+      const fdyModelChart = ensureDoughnut('foundryModelChart');
+      if (fdyModelChart) {
+        const entries = Object.entries(fdyModels);
+        fdyModelChart.data.labels = entries.map(e => e[0]);
+        fdyModelChart.data.datasets[0].data = entries.map(e => e[1].input_tokens + e[1].output_tokens);
+        fdyModelChart.update('none');
+      }
+      const fdyLatencyChart = ensureBar('foundryLatencyChart');
+      if (fdyLatencyChart) {
+        fdyLatencyChart.data.labels = (d.azure_anthropic.endpoints || []).map(e => e.name);
+        fdyLatencyChart.data.datasets[0].data = (d.azure_anthropic.endpoints || []).map(e => +e.avg_response_time_ms || 0);
+        fdyLatencyChart.update('none');
+      }
+    } else {
+      fdyContent.innerHTML = '<div class="info-box">未配置 Foundry Claude（<code>azure_anthropic</code>）渠道。它与 Azure OpenAI 是同一个 Foundry 资源的两个面，需各自配置；配置完成并重启服务后，此页将显示对应端点。</div>';
+      fdyContent.dataset.built = '';
     }
 
     // GitHub Copilot section
@@ -1081,10 +3212,100 @@ document.getElementById('pauseRefresh').addEventListener('click', event => {
 });
 document.getElementById('refreshHistory').addEventListener('click', () => loadHistory(Number(document.getElementById('histDays').value)));
 document.getElementById('cleanupForm').addEventListener('submit', event => { event.preventDefault(); cleanupHistory(); });
+wireSubtabs();
+// A real form, so Enter submits and password managers behave.
+document.getElementById('panelLockForm').addEventListener('submit', event => {
+  event.preventDefault(); unlockPanels(false);
+});
+document.getElementById('unlockWithKey').addEventListener('click', () => unlockPanels(true));
+document.getElementById('keysAdminKey').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); unlockPanels(true); }
+});
+document.getElementById('lockPanels').addEventListener('click', () => lockPanels());
+document.getElementById('retryLockPanels').addEventListener('click', () => lockPanels());
+document.getElementById('reloadKeys').addEventListener('click', reloadKeysFromSource);
+document.getElementById('saveRule').addEventListener('click', saveRule);
+document.getElementById('resetRuleForm').addEventListener('click', resetRuleForm);
+document.getElementById('restoreRoute').addEventListener('click', () => clearRouting(currentRuleModel()));
+document.getElementById('retryRoutingDiagnostic').addEventListener('click', () => {
+  if (!keysInFlight) refreshRoutingDiagnostic();
+});
+document.getElementById('routeManageAccounts').addEventListener('click', () => switchSubtab('accounts'));
+document.getElementById('closeRouteEditor').addEventListener('click', () => {
+  if (!guardRouteNavigation()) return;
+  routeEditorState.requestSequence++;
+  Object.assign(routeEditorState, {model: '', baseline: null, draft: null, diagnostic: null, diagnosticState: 'idle', dirty: false});
+  routingDiagnostic = null; cancelRouteReview();
+  document.getElementById('routeEditor').hidden = true;
+  document.getElementById('routeEditorEmpty').hidden = false;
+  renderRoutingList();
+});
+document.getElementById('addRule').addEventListener('click', () => {
+  if (!guardRouteNavigation()) return;
+  document.getElementById('routeAddPanel').hidden = false;
+  document.getElementById('ruleModelCustom').value = '';
+  document.getElementById('ruleModel').value = '';
+  document.getElementById('ruleModel').focus();
+});
+document.getElementById('startRule').addEventListener('click', () => {
+  const model = (document.getElementById('ruleModelCustom').value || document.getElementById('ruleModel').value || '').trim();
+  if (!model || model.length > 190) { say('routing', 'error', '请选择模型或输入 1–190 个字符的完整模型名称。'); return; }
+  loadRuleIntoEditor(model);
+});
+document.getElementById('cancelAddRule').addEventListener('click', () => { document.getElementById('routeAddPanel').hidden = true; });
+document.getElementById('routeSearch').addEventListener('input', renderRoutingList);
+document.querySelectorAll('[name="routeAccountScope"]').forEach(input => input.addEventListener('change', () => changeRouteAccountMode(input.value)));
+document.getElementById('ruleModel').addEventListener('change', () => {
+  document.getElementById('ruleModelCustom').value = '';
+});
+document.getElementById('ruleModelCustom').addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); document.getElementById('startRule').click(); }
+});
+document.getElementById('ruleProvider').addEventListener('change', () => {
+  renderOrderPreview(); renderMessagesPaths(); renderRulePreview();
+});
+document.getElementById('ruleMessagesProvider').addEventListener('change', () => {
+  renderOrderPreview(); renderMessagesPaths(); renderRulePreview();
+});
+document.getElementById('panelPasswordForm').addEventListener('submit', event => {
+  event.preventDefault(); changePanelPassword();
+});
+document.getElementById('clearPanelPassword').addEventListener('click', clearPanelPassword);
+document.getElementById('credentialForm').addEventListener('submit', event => { event.preventDefault(); submitCredential(); });
+document.getElementById('credProvider').addEventListener('change', () => {
+  document.getElementById('credSecret').value = '';
+  syncCredentialFields();
+});
+document.getElementById('addCredential').addEventListener('click', () => {
+  document.getElementById('credentialEntry').open = true;
+  syncCredentialFields();
+  document.getElementById('credProvider').focus();
+});
+syncCredentialFields();
+for (const [id, url, section] of [['refreshKeysPanel', '/admin/api-keys', 'clientkeys'],
+    ['refreshAccountsPanel', '/admin/copilot/accounts', 'accounts'],
+    ['refreshCodexPanel', '/admin/codex-models', 'codex'],
+    ['refreshCredentialsPanel', '/admin/credentials', 'credentials']]) {
+  document.getElementById(id).addEventListener('click', () => {
+    if (!keysInFlight && panelReady(section)) reloadPanel(url);
+  });
+}
+document.getElementById('refreshPasswordPanel').addEventListener('click', () => {
+  if (!keysInFlight && panelReady('panel')) refreshPanelSession();
+});
+document.getElementById('deviceStart').addEventListener('click', startDeviceFlow);
+document.getElementById('devicePoll').addEventListener('click', pollDeviceFlow);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !refreshPaused) refresh(true); });
 refresh();
 setInterval(refresh, REFRESH_MS);
 setInterval(updateRefreshState, 1000);
+// A live session survives a page reload, so restore it without asking. This is
+// the whole point of moving off the API Key: reloading used to mean retyping.
+refreshPanelSession().then(authenticated => {
+  if (authenticated) loadAllPanels();
+});
+// Keep the countdown honest without polling the server for it.
+setInterval(() => { if (panelSession.authenticated) renderSessionBar(); }, 30000);
 </script>
 </body>
 </html>

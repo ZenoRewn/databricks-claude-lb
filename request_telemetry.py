@@ -8,21 +8,23 @@ import asyncio
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-import json
+from datetime import datetime, timezone
 import logging
 import os
 import re
 import time
 import uuid
 from fastapi import HTTPException
-from request_budget import startup_budget, startup_seconds, UpstreamStartupTimeout, remaining_seconds
+from request_budget import (startup_budget, effective_startup_seconds, UpstreamStartupTimeout,
+                            remaining_seconds)
 from request_timing import CURRENT as CURRENT_TIMING, Timeline, PhaseMetrics, observe_event
 from response_semantics import REASONS, assess_json, exception_reason, failure_reason
 from safe_diagnostics import safe_fields, safe_identifier, DIAGNOSTIC_DROPS, transport_details
 
 logger = logging.getLogger('main')
-ROUTES = {'/v1/messages':'messages', '/v1/responses':'responses', '/v1/chat/completions':'chat'}
-APIS = ('messages','responses','chat')
+ROUTES = {'/v1/messages':'messages', '/v1/responses':'responses', '/v1/chat/completions':'chat',
+          '/v1/decision':'decision', '/v1/images/generations':'images', '/v1/images/edits':'images'}
+APIS = ('messages','responses','chat','decision','images')
 PROVIDERS = ('databricks','azure_openai','copilot')
 SEND_RESULTS = ('http_1xx', 'http_2xx', 'http_3xx', 'http_4xx', 'http_5xx',
                 'transport_error', 'startup_timeout', 'cancelled', 'unknown')
@@ -66,9 +68,29 @@ def context_hint_headers(summary):
     return headers
 
 
+def event_stamp():
+    """When *this event* happened, as its own field inside the payload.
+
+    `started_at_unix` is the request's start and is deliberately shared by every
+    event of that request — which is exactly the trap the 2026-10-16 GHCP review
+    fell into: a request that retried for six minutes produced a circuit trip, a
+    trial admission and a trial outcome that all carried the same instant, and
+    four statements had to be retracted. The JSON formatter does emit `ts` from
+    `record.created`, so production was not missing the data; what was missing
+    was a time *in the event* that survives export, re-parsing, and the default
+    text formatter (which carries no time at all).
+
+    Monotonic is recorded alongside because wall clock can step; ordering within
+    a process should not depend on NTP behaving.
+    """
+    return {'event_time': datetime.fromtimestamp(time.time(), timezone.utc)
+                                  .isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+            'event_monotonic': round(time.monotonic(), 6)}
+
+
 def log_event(fields):
     try:
-        fields = safe_fields({**log_context(), **fields, 'schema_version': 1})
+        fields = safe_fields({**log_context(), **event_stamp(), **fields, 'schema_version': 1})
         logger.info('%s', fields['kind'], extra=fields)
     except Exception:
         # Observability must never cancel generation or strand an owned response.
@@ -151,6 +173,8 @@ class RequestRecord:
     rejected_parameters: set = field(default_factory=set)
     transformed_parameters: set = field(default_factory=set)
     image_trim_policy: str = field(default_factory=lambda: IMAGE_TRIM_POLICY)
+    image_count: int | None = None
+    image_limit: int | None = None
     failure_reason: str = 'none'
     error_origin: str = 'none'
     requested_model: str = 'unknown'
@@ -237,11 +261,14 @@ def note_local_terminal(code):
     if record is None:
         return
     mapping = {'upstream_truncated': 'upstream_truncated', 'pool_acquire_timeout': 'pool_timeout',
+               'identity_conflict': 'identity_conflict', 'identity_mapping_limit': 'identity_mapping_limit',
+               'identity_transform_error': 'identity_transform_error',
                'protocol_buffer_limit': 'local_resource_limit', 'local_observer_error': 'local_observer_error',
                'request_deadline_exceeded': 'request_deadline_exceeded'}
     reason = mapping.get(code)
     if reason:
         note_failure(reason, origin='local' if reason in ('local_resource_limit', 'local_observer_error',
+                                                        'identity_conflict', 'identity_mapping_limit', 'identity_transform_error',
                                                         'request_deadline_exceeded') else 'transport')
     elif record.failure_reason == 'none':
         note_failure('unknown')
@@ -288,10 +315,12 @@ def reject_parameters(fields, *, status=400, code='parameter_not_forwarded'):
         'parameters': sorted(values), 'lb_request_id': current_request_id(), 'retryable': False}})
 
 
-def require_image_trim_consent():
+def require_image_trim_consent(image_count=None, image_limit=None):
     record = CURRENT.get()
     if record is None:
         return  # Explicit standalone transformation helper, outside serving.
+    # Recorded before any rejection so a 413 says how far over the limit it was.
+    record.image_count, record.image_limit = image_count, image_limit
     if record.parameter_policy == 'strict':
         reject_parameters({'images.trimmed'})
     if record.image_trim_policy != 'allow':
@@ -401,7 +430,9 @@ async def inference_call(awaitable, provider, api_type, *, model=None, endpoint=
     result = 'transport_error'
     status = None
     http_version = 'unknown'
-    budget = startup_seconds(provider, api_type, model)
+    # Capped by whatever deadline the request has left: a retry inherits the
+    # remaining budget instead of a fresh full one.
+    budget, budget_source = effective_startup_seconds(provider, api_type, model)
     timeline = CURRENT_TIMING.get()
     timing = timeline.begin_attempt(budget) if timeline is not None else None
     try:
@@ -430,7 +461,8 @@ async def inference_call(awaitable, provider, api_type, *, model=None, endpoint=
                 'result':result,'upstream_status':status if type(status) is int else None,
                 'http_version': http_version,
                 'duration_seconds':round(time.monotonic()-started,6)}
-        fields.update(startup_budget_seconds=budget,
+        fields.update(startup_budget_seconds=budget, startup_budget_source=budget_source,
+                      remaining_budget_seconds=remaining_seconds(),
                       upstream_headers_received=timing.header_seconds is not None if timing else None,
                       phase_seconds={'send_to_headers': timing.header_seconds if timing else None,
                                      'send_call': timing.send_seconds if timing else None})
@@ -553,6 +585,7 @@ class RequestTelemetryMiddleware:
                     'parameter_policy':record.parameter_policy,'dropped_parameters':sorted(record.dropped_parameters),
                     'rejected_parameters':sorted(record.rejected_parameters),
                     'transformed_parameters':sorted(record.transformed_parameters), 'image_trim_policy':record.image_trim_policy,
+                    'image_count':record.image_count,'image_limit':record.image_limit,
                     'outcome':outcome,'http_status':status,'generation_outcome':record.generation,
                     'failure_reason':record.failure_reason,
                     'error_origin':record.error_origin,

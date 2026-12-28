@@ -34,6 +34,16 @@ preflight → gating → pausing → draining → stopping → starting
 
 镜像与 `lb.zeno.ink/source-revision` Pod template 注解在同一次条件补丁中更新；回滚恢复原注解值或其缺失状态，保留无关注解。计划、集群预检和每次实际切换前的 server dry-run 均核对返回的完整目标 Pod spec/注解，正常 ACK 也读回核对；admission 改写不能被当成已应用。ACK 丢失仍先读回，不为补注解重复滚动。注解不替代 runtime hash 或 registry digest 证明。修复与验证见 [源码身份回执](reviews/2026-09-30-release-source-identity/REPORT.md)。
 
+可选的 `target_env` 仅允许两个 Responses 身份配置：`COPILOT_RESPONSES_ITEM_ID_MODE` 和 `COPILOT_RESPONSES_ITEM_ID_MODELS`。它们与镜像、源码注解共用一次条件模板补丁，不支持任意环境变量、凭据修改或单独的环境滚动。旧镜像必须对应私有快照中的完整原环境；目标镜像必须对应计划的完整目标环境。其他 `env`、`envFrom` 和配置引用仍受保护。实际写入同时校验原模板、UID、resourceVersion、发布所有权和执行代次；任何其他环境状态均要求停止处理。
+
+JSON Patch 在 Kubernetes SDK 完成序列化后，对字面 `<`、`>`、`&` 使用语义等价的 `\u003c`、`\u003e`、`\u0026` 转义。2026-10-21 的 AKS 维护前 dry-run 已验证：同一 UID/resourceVersion 和完整模板，默认编码在含这些字符的 initContainer 多行命令上返回 422，等价转义后返回 200。适配器仅包装当前客户端已有的连接池，不修改全局 JSON 编码器、认证、TLS、超时、其他请求类型或原值检查；存在 Content-Length 时同步更新长度。完整模板 CAS 和目标读回检查均保留。真实 SDK 编码回归由 CI 的 Python 3.12 任务安装既有协调器依赖锁后执行；未安装该 SDK 的其他应用测试任务只会显式跳过 SDK 专属用例，其余编码测试照常执行。
+
+带非空 `target_env` 的计划使用 `lb-release-plan-v2`，使旧版协调器明确拒绝，而不会静默忽略环境变更。新协调器继续接受无环境变更的 v1 历史计划；非空环境变更不能塞进 v1。提交 v2 前必须确认两个协调器都已更新为支持它的镜像。回滚恢复整个原 `env` 列表，包括顺序、`valueFrom`、空值及字段缺失状态，不把原来不存在的配置留在旧镜像上。目标仍须使用不同的不可变镜像引用。
+
+**唯一容忍的 env 差异是 AKS workload identity webhook 的后缀。** 带 `azure.workload.identity/use: "true"` 标签的 Pod 会被 webhook 追加 `AZURE_CLIENT_ID` / `AZURE_TENANT_ID` / `AZURE_FEDERATED_TOKEN_FILE` / `AZURE_AUTHORITY_HOST` 四个字面量，模板里没有。2026-12-12 `lb-gpt63-9f5e86d` 因此在 preflight 停在 `pod_environment_does_not_match_reviewed_image`（生产未动）—— 此前带 `target_env` 的发布都早于该标签启用。`verify_pod_environment` 只在标签存在、名字属于这四个、只有 `value`、整段位于模板 env 之后且不遮蔽模板已声明名字时剥掉它；其余任何差异照旧拒绝。
+
+新镜像预检 Pod 使用计划环境，旧镜像预检 Pod 使用原环境；二者在接受成功前都读回核对镜像、`env` 和 `envFrom`。实际新 Pod 和回滚 Pod 在恢复路由前也需通过对应环境检查。预检的历史成功回执仍按原机制持久化，不因后续 deadline 改写而反复运行。配置在应用启动时加载，以上流程不提供在途请求的热切换。
+
 单写者停止使用受控 Pod finalizer 保留容器终止证据，再允许启动替代实例；不通过 force delete 应用 Pod 冒充排空。未调度且已进入删除的 Pod 单独记录“未分配运行节点”的证据。节点失联而没有终止证据时不会启动另一 writer。
 
 默认维护预算为 300 秒，前向切换最多 150 秒、排空最多 60 秒，至少保留 150 秒恢复时间。回滚到已经接过流量的新版之前，同样先暂停、排空并确认退出。预算是自动化恢复目标，不能保证控制平面或节点故障时仍在五分钟内恢复，也不授权强杀长请求。
@@ -42,7 +52,11 @@ preflight → gating → pausing → draining → stopping → starting
 
 ## 安装材料
 
-协调器使用独立镜像及 [独立依赖锁](../operations/release/requirements.lock)。构建：
+协调器使用独立镜像及 [独立依赖锁](../operations/release/requirements.lock)。
+
+应用新增运行模块时，CLI 与协调器必须使用相同的 `operations/release/model.py` 文件清单；`validate_plan` 要求 `source_hashes` 与 `APP_FILES` 严格集合相等。`responses_item_identity.py` 已加入应用镜像、运行来源清单和 `APP_FILES`，所以后续发布该版本前需要重建并受控更新协调器镜像。协调器 Dockerfile 已复制整个 `operations/release` 目录，无须把应用模块另行复制到协调器；旧协调器不能验证新清单。此依赖不代表本次本地修改已经构建、安装或部署了协调器。
+
+构建命令：
 
 ```bash
 docker build --platform linux/amd64 -f deploy/release/Dockerfile \
@@ -107,6 +121,16 @@ business_probes:
     max_tokens: 64
 ```
 
+需要一并调整身份配置时，可向 profile 增加以下可选块；模型名须替换为当次发现并批准的精确清单：
+
+```yaml
+target_env:
+  COPILOT_RESPONSES_ITEM_ID_MODE: stabilize
+  COPILOT_RESPONSES_ITEM_ID_MODELS: gpt-6-astra,gpt-6-sol
+```
+
+模式只能为 `off`、`observe`、`stabilize`。模型 CSV 不允许通配符、空成员、空白或重复项，每个名称最多 128 个 ASCII 字符、最多 128 个名称、总长最多 16384 字符；空字符串表示没有命中的模型。名称允许字母、数字、点、下划线、冒号、斜杠和连字符，并以字母或数字开头。仅接受字面字符串，不能传入 `valueFrom` 或脚本。所选键在原环境中重复时拒绝猜测其优先级。`review.json` 明示这两个允许公开的目标值；私有完整原环境仍仅留在私有快照中。
+
 公开探针目标必须属于实际指向目标 Service 的 Ingress host；不向任意配置 URL 发送 LB 凭据，不跟随推理请求重定向。计划限制 1～8 个固定合成探针，每个最多 512 输出 token、合计最多 2048；`max_tokens` 是输出限制，不是供应商费用报价。
 
 ```bash
@@ -118,6 +142,26 @@ python -m operations.release --context YOUR_CONTEXT --kubeconfig YOUR_KUBECONFIG
 `plan` 读取现场并执行 API Server dry-run，不修改应用。新目录为 0700，文件为 0600，不覆盖既有计划。审阅 `review.json` 的旧版本、目标 digest、全部入口、固定探针/生命周期设置、预算与业务探针；私有 `snapshot.json` 不进入 Git、聊天或公开 artifact。
 
 预检还会使用不匹配业务 Service 的短期 Pod 验证新旧镜像可拉取及导入、目标运行文件/真实 Dashboard、配置和只读 MySQL schema。检查列宽、collation、索引与引擎，不执行 DDL。验证 Pod 保留目标资源 requests 和调度条件；没有调度余量会停在维护前。
+
+### 已修（2026-10-18）：首次拉取慢时，通过了的镜像预检会被读成硬失败
+
+`_image_preflight` 的校验 Pod 带 `activeDeadlineSeconds=90`，而该函数在 preflight 阶段**每个 tick（1 秒）都被重新调用**，结论是从 `pod.status.phase` 现场推导的 —— 它不记住上一次的结果。于是 Pod 退出后、phase 尚未落到 `Succeeded` 期间若跨过 deadline，kubelet 会把它判成 `DeadlineExceeded` → `Failed`，下一个 tick 就抛 `image_preflight_failed`。
+
+2026-10-16 实测到的时间线（节点上两个镜像都未缓存）：
+
+| 时刻 | 事件 |
+|---|---|
+| t+0 | preflight 开始 |
+| t+66 | `-new` 校验通过（拉取 + 校验 23 个运行文件共 66s），创建 `-old` |
+| t+81 | `-old` 容器 **exit 0**、打印 `OLD_IMAGE_IMPORT_OK` —— 检查其实**通过了** |
+| t+156 | `-old` 的 90s deadline 到；phase 迟迟未落到 `Succeeded`（sandbox 到 t+169 才拆），被判 `Failed` |
+| t+171 | 下一个 tick 读到 `Failed` → `RuntimeError('image_preflight_failed')` |
+
+**后果有界**：失败发生在 preflight，**不进入维护窗口**（`maintenance_started_at: null`），版本、Pod、generation 全程不变，生产零影响。换一个 release ID 重跑即可通过 —— 此时镜像已缓存在节点上，预检远快于 deadline 窗口。
+
+修法是让 `_image_preflight` 把首次观察到的成功结果记进 `action_receipts`，后续 tick 不再重新推导，与工具里其他步骤的既有写法一致。**不要只调大 `activeDeadlineSeconds`**：那只是把同一枚时间炸弹的引线加长，首次拉取更慢时照样会炸。现场证据见 [2026-10-16 事件回执](reviews/2026-10-16-ghcp-half-open/REPORT.md)。
+
+**2026-10-18 已实施**，并在那之上多加一条更早的成功判据：容器**以 exit code 0 终止**本身即视为通过。它在 `containerStatuses` 里出现的时刻**早于** phase 落定，也不会被后来的 `DeadlineExceeded` 改写 —— 正是上面那条时间线里 t+81 就已具备、而旧实现到 t+171 仍未采信的证据。两条判据任一成立即写入回执，后续 tick 直接返回且**不再读取 Pod**。回归由 `tests/release/test_image_preflight.py` 钉住：把判定还原成修复前的形态，其中 5 条会红。
 
 授权范围和具体计划明确后提交：
 

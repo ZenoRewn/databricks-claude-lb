@@ -176,7 +176,7 @@ LB 自带图片自动压缩（>200KB base64 → ≤1280px JPEG@82）；如果压
 
 ### 真因
 
-GHCP 部分新模型（gpt-5.5、gpt-5.6-sol、gpt-5.6-luna、gpt-5.6-terra、gpt-5-codex 等）**只允许走 `/responses` API**，不允许走 `/chat/completions`。这是 GHCP 上游的强约束，LB 无法绕过。
+GHCP 部分新模型（gpt-5.6-sol、gpt-5.6-terra、gpt-6-astra、gpt-6.1-sol、gpt-6.1-terra、gpt-5.4-nano、grok-4.6/4.7 等）**只允许走 `/responses` API**，不允许走 `/chat/completions`（后者回 400 `unsupported_api_for_model`）。这是 GHCP 上游的强约束，LB 无法绕过。反向也有：`gemini-3.8-flash`、`gemini-4-argon` 只走 `/chat/completions`，经 `/v1/responses` 同样 400。每个模型可用的入口见 `/v1/models` 条目里的 `supported_endpoints`。
 
 ### 解决
 
@@ -424,6 +424,7 @@ KQL / Loki 直接过：`ContainerLog | where LogEntry contains "copilot_pool_tim
 - `COPILOT_UPSTREAM_PROBE_TIMEOUT`（默认 3s）：DNS + TCP 探针的每一步超时。
 - `COPILOT_UPSTREAM_PROBE_CACHE_TTL`（默认 5s）：探针结果缓存 TTL，防止密集失败风暴。
 - `COPILOT_POOL_MAX_CONNECTIONS` / `COPILOT_POOL_MAX_KEEPALIVE` / `COPILOT_POOL_KEEPALIVE_EXPIRY`：池上限与 keepalive；只在 `httpx_pool_observed_full=true` 的那类观测下调大池上限才有意义。
+- `COPILOT_H2_RETIRE_STREAM_ID`（默认 400，`0` 关闭）：出向 h2 stream id 达到此值就主动退休该连接。h2 下所有流量复用一条连接，服务端对单连接的流数有一个没有文档的上限（2026-10-17 实测在 683 以下开始拒绝新流且**不发 GOAWAY**），主动轮换比撞上去再恢复便宜得多。关掉它只会停掉主动轮换，收到 REFUSED_STREAM 时的被动退休仍然生效。见 [第 22 条](#22-ghcp-一段时间内全部大请求失败但网络正常单独调用也正常)。
 
 ### 相关 metrics
 
@@ -655,7 +656,7 @@ COPILOT_STRIP_INPUT_ITEM_IDS=false    # 恢复原样透传
 `encrypted_content` 的**归属**，主动剥 id 结构上防不住。正确读法见 [第 17 节](#17-上游拒绝-opaque-state-时的有界恢复阶梯)。
 
 另外：会话被永久毒化的原因**不是** LB 重启换 session token —— 那条假设已被实测否证，见
-[第 16 节](#16-重启会让客户端手里的会话状态失效--实测不成立)。
+[第 16 节](#restart-does-not-invalidate-session-state)。
 
 ---
 
@@ -763,6 +764,8 @@ copilot_upstream_401_total{scope="endpoint"} > 0               # 真凭证问题
 ```
 
 ---
+
+<a id="restart-does-not-invalidate-session-state"></a>
 
 ## 16. 「重启会让客户端手里的会话状态失效」—— 实测不成立
 
@@ -1010,3 +1013,270 @@ curl -s $LB/metrics | grep copilot_session_affinity_total
 
 亲和依赖客户端提供稳定会话键。若你的客户端不发 `prompt_cache_key`（`absent` 一直涨），它就拿不到
 亲和保护，只能靠恢复阶梯。这种情况下要么让客户端带上该字段，要么**保持单账户**。
+
+---
+
+## 19. Dashboard「密钥与渠道」页解锁不了
+
+### 症状
+
+页面显示「未配置面板密码，请改用 LB API Key 解锁」，或输了密码报「密码不正确」，
+或反复提示「尝试过于频繁」。
+
+### 真因与解决
+
+先问一下状态，这个端点**不需要凭据**，所以它永远答得上来：
+
+```bash
+curl -s https://lb.zeno.ink/admin/session | python3 -m json.tool
+```
+
+`password_source` 先决定往哪查 —— 密码有两个可能的来源，查错了会白费时间：
+
+| `password_source` | 现在生效的是 | 往哪查 |
+|---|---|---|
+| `store` | **存储里的覆盖值**（页内改过），它优先于环境变量 | 环境变量此刻不生效，核对 Secret 没有意义。忘了就用 LB API Key 解锁后在「面板密码」页重设 —— 验证器是单向的，**找不回来** |
+| `env` | `LB_DASHBOARD_PASSWORD` | 见下方「长度陷阱」 |
+| `none` | 两者都没有 → 密码登录整体不可用 | 用 LB API Key 解锁（那条路径**始终**可用），再在「面板密码」页设一个 |
+
+| `password_configured` | 含义 | 解决 |
+|---|---|---|
+| `false` | 两个来源都没有，**或 env 那份短于 12 个字符** | 见下方「长度陷阱」；也可直接用 LB API Key 解锁，那条回落路径一直可用 |
+| `true` 但密码被拒 | 密码确实不对，或首尾带了复制粘贴来的空白 | 先看 `password_source`：`store` 就别去核对 Secret 了 |
+
+**长度陷阱：`kubectl describe secret` 报的是字节数，而网关判的是字符数。**
+13 字节的纯 ASCII 密码是 13 个字符、合格；而同样 13 字节的中文密码只有 4 个字符，
+会被静默判为「未配置」，面板始终打不开。用网关自己的判据验：
+
+```bash
+kubectl -n zeno-apps get secret claude-lb-credential-key -o json \
+  | python3 -c "
+import base64, json, sys
+pw = base64.b64decode(json.load(sys.stdin)['data']['LB_DASHBOARD_PASSWORD']).decode()
+print('字符数:', len(pw), '(需 >= 12)  首尾空白:', pw != pw.strip())"
+```
+
+**「尝试过于频繁」是退避，不是故障。** 连续 5 次失败后按来源指数退避（30s 起翻倍、
+有上限），**退避期内正确密码也会被拒**且与错误密码返回同一个 code —— 这是有意的，
+否则响应就成了一个旁路的密码预言机。等 `Retry-After` 秒数即可；退避**只计密码路径**，
+所以此时 `x-api-key` 仍然照常可用，脚本不受影响。改密码时填错当前密码走的是**同一个**
+计数器，所以那边连试几次也会把这边锁住。
+
+**改 env 那份要重启才生效**：它是启动时读的，`kubectl patch` 改 Secret 不会让运行中的
+Pod 看到新值。**页内改密码不需要重启**（写的是存储覆盖值），但反过来有个边界：策略存储
+只在启动时加载，所以**多副本下其余副本在重启前仍然接受 env 里的旧密码** —— 页内改完请
+同步更新 Secret 再滚动重启。当前为单副本部署。
+
+**会话是进程内的**，所以任何重启都会让已解锁的浏览器需要重新解锁，多副本之间也不共享
+（换 Pod 要重新解锁，这不是故障）。改密码成功会**主动失效其他会话**，只留调用方自己那条。
+
+---
+
+## 20. 路由规则配了，但模型没走预期的 provider / 账户
+
+### 症状
+
+给某模型设了「GHCP 优先 + 指定账户」，实际仍落到 Foundry；或者该模型从 `/v1/models`
+里消失了；或者 Dashboard 的「生效候选」列显示**空**。
+
+### 真因
+
+候选是**五层叠加**的结果，不是单层决定的 —— 先读 [策略层总览](CONFIGURATION.md#policy-layers-overview)。
+最常见的三种：
+
+1. **选中的账户服务不了这个模型。** 账户选择只做减法，不会让账户获得它席位没有的
+   模型。选中的账户都不具备该模型时 GHCP 候选为空，请求按既有逻辑落到 Foundry ——
+   **这不是错误**，与那些账户全部熔断同效。Dashboard 保存后会给出警告，
+   响应里也有 `copilot_candidates_empty: true`。
+2. **provider 偏好只排序、不筛除。** 把 GHCP 提到最前不会阻止 Foundry 兜底；要真正
+   禁掉某个 provider，用 per-key 的渠道 allowlist（那一层才做减法）。
+3. **与 `allowed_models` 撞了。** 模型→账户 和 账户→允许模型 是同一件事的两个方向，
+   **取交集**，任一侧把这个组合排除掉就没有候选。两处都要看。
+
+### 排查
+
+**先问一个模型的候选诊断** —— 它直接回答「是哪一层摘掉了哪个账户」，不必靠对照两个
+页面去推。Dashboard 上就是路由规则页的候选矩阵，命令行是同一个端点：
+
+```bash
+MODEL=gpt-5.4
+curl -s "https://lb.zeno.ink/admin/model-routing/$MODEL" -H "x-api-key: $KEY" \
+  | python3 -c "
+import json, sys
+b = json.load(sys.stdin)
+print(f\"{b['model']}  顺序={b['effective_openai_order']}  限定={b['copilot_accounts'] or '不限定'}\")
+print('生效候选:', b['effective_copilot_accounts'] or '（空 —— 请求会落到 Foundry）')
+for a in b['accounts']:
+    mark = '接流量' if a['serves_model'] else (a['reason'] or '?')
+    extra = '' if a['serves_model_ignoring_selection'] else '（选上也不会服务该模型）'
+    warn = '' if a['capability_known'] else '  [未发现能力 → 对所有模型通配]'
+    print(f\"  {a['account']:14s} 启用={str(a['enabled']):5s} 选中={str(a['selected']):5s} {mark}{extra}{warn}\")"
+```
+
+`reason` 是闭集，每个值对应一处修法 —— 对照表见
+[排除原因](CONFIGURATION.md#exclusion-reasons)。两组最容易混淆的要分清：
+`not_in_capability` 是上游事实（重新「刷新能力」），`excluded_by_allowed_models` 是运维
+意图（改账户页的勾选）；`account_disabled` 是有人关过，`account_never_enabled` 是从没
+开过 —— 后者去找一个自己从未拨过的开关会白费时间。
+
+**「账户开着却不接流量」单独有一列。** GHCP 账户页的「实际接流量」会把它报成
+「已启用但闲置」，成因通常就是某个 per-model 账户选择把它从每个模型上摘掉了。只看启用
+开关会读成「开着就是在用」。
+
+再看全局，一条命令过全五层（`effective_copilot_accounts` 由服务端按 `supports()` 算出，
+客户端算不出来）：
+
+```bash
+curl -s https://lb.zeno.ink/admin/model-routing -H "x-api-key: $KEY" \
+  | python3 -c "
+import json, sys
+b = json.load(sys.stdin)
+print('默认顺序:', b['default_openai_order'])
+print('可选账户:', [(a['account'], a['enabled']) for a in b['copilot_accounts_available']])
+for p in b['preferences']:
+    print(f\"  {p['model']:24s} 顺序={p['effective_openai_order']} 限定={p['copilot_accounts'] or '不限定'}\"
+          f\" 生效候选={p['effective_copilot_accounts']}\" + ('  ← 空！' if p['copilot_candidates_empty'] else ''))
+print('策略存储:', {k: b['policy'].get(k) for k in ('state','backend','model_preferences','model_accounts','accounts')})"
+```
+
+`policy.state` 不是 `loaded` 时，**所有层都回落配置基线**（见
+[统一降级规则](CONFIGURATION.md#policy-degradation-config-is-the-baseline)）——
+此时「规则没生效」是预期行为，先修存储。
+
+**没有列出的模型维持原本规则**，这是设计而非遗漏：规则表只列有人显式配过的模型。
+
+---
+
+## 21. GHCP 熔断后恢复慢 / 一直停在 HALF_OPEN
+
+### 症状
+
+某个 GHCP 账户熔断后长时间不恢复；`/metrics` 里 `circuit_open=1` 却 `retry_after_seconds=0`；
+或者看起来「每 60 秒重试一次却总是失败」。
+
+### 先分清两件事
+
+**HALF_OPEN 不是「正在重试」，而是「允许一个真实请求来试」。** 没有业务请求到达时停在这个
+状态是**正常设计**，不是死锁，也没有任何后台定时器在发请求。所以恢复慢通常不是熔断器坏了，
+而是**没有合适的请求来认领试探槽**。
+
+一条命令把等待变成数字（2026-10-16 之前这个数只能靠翻日志反推）：
+
+```bash
+curl -s https://lb.zeno.ink/stats -H "x-api-key: $KEY" \
+  | python3 -c "
+import json, sys
+for ep in json.load(sys.stdin).get('github_copilot', {}).get('endpoints', []):
+    print(f\"{ep['name']:14s} {ep['circuit_state']:9s}\"
+          f\" 冷却已过={ep['cooldown_elapsed_seconds']}s\"
+          f\" 距上次试探={ep['seconds_since_last_trial']}\"
+          f\" 上次试探={ep['last_trial_outcome']}（{ep['last_trial_age_seconds']}s 前）\"
+          f\" 在途试探={ep['trial_in_flight_age_seconds']}\")"
+```
+
+| 读到的 | 含义 | 下一步 |
+|---|---|---|
+| `cooldown_elapsed_seconds` 很大、`last_trial_outcome` 为 `null` | 冷却早就过了，**从来没有请求来试过** | 发一个**小的**真实请求即可恢复（注意：这是真调用、真计费，不是只读健康检查） |
+| `trial_in_flight_age_seconds` 很大 | 有一笔试探**占着槽**迟迟不结束 | 多半是大请求/流式请求卡在上游；它结束前不会有第二次试探 |
+| `last_trial_outcome` 为 `inconclusive` 且反复 | 试探被取消而非失败 | 看事件里的 `inconclusive_kind` 与 `upstream_headers_received`：未收到响应头的取消**对上游零证据** |
+| `last_trial_outcome` 为 `failed` 且反复 | 上游真的还在拒 | 查 `lb_upstream_error` 的 `http2_error_code` 与作用域 |
+
+### 为什么阈值 5 可能只来自 2 个请求
+
+一次可重放失败（HTTP/2 `REFUSED_STREAM`，code 7）最多重试 **3** 次，每次都是一个独立
+attempt，各记一次错误。所以**两个业务请求就能打满阈值 5**。跳闸事件自己会说：
+
+```bash
+# contributing_attempts=5, contributing_requests=2
+kubectl -n zeno-apps logs deploy/claude-lb --since=1h \
+  | grep lb_circuit_transition | grep failure_threshold
+```
+
+这是**有意不改**的口径，理由见 [有意未改的部分](RESILIENCE.md#deliberately-unchanged) ——
+按请求计数会让端点真死时保护晚得多。
+
+### 读日志时的时间口径
+
+用 **`event_time`**，不要用 `started_at_unix`。后者是**请求**的起点，同一请求的所有事件
+共用它；拿它当事件时间，一个重试了六分钟的请求会被压成同一瞬间。2026-10-16 的复盘就是
+这样导致四条表述被撤回。详见
+[事件时间](OBSERVABILITY_AND_CONTEXT.md#event-time-and-image-detection)。
+
+### 不要做的几件事
+
+- **不要只把熔断阈值调大** —— 只会让更多请求去经历那段长时间失败。
+- **不要把客户端取消算成上游失败** —— 会误伤账户健康度。
+- **不要因为取消的试探就判定上游已恢复** —— 没有拿到上游成功证据。
+- **不要仅因备用账户存在就启用它** —— 要先验模型/API/鉴权与会话亲和。
+- **不要无条件关掉 HTTP/2 或每次 RST 就重建整个连接池** —— 重建会打断在途响应。但
+  2026-10-17 之后有了针对性的中间手段：REFUSED_STREAM 会**优雅退休那一条连接**（只拦新流），
+  见 [第 22 条](#22-ghcp-一段时间内全部大请求失败但网络正常单独调用也正常)。
+
+## 22. GHCP 一段时间内「全部大请求失败」，但网络正常、单独调用也正常
+
+### 症状
+
+```
+RemoteProtocolError: Upstream request could not complete; execution may have occurred.
+(connection_id=... chunks_yielded=0 first_event=None last_event=None
+ probe.ok=True dns_ms=27 tcp_ms=229 ips=140.82.114.22)
+```
+
+典型表现：**一道断崖**。之前十几分钟同样大小的请求稳定成功，某一刻之后同类请求几乎全败；
+`probe.ok=True`、DNS/TCP 正常；你用别的客户端单独调 GHCP 却完全正常。
+
+### 识别签名（四个一起出现才是这个问题）
+
+| 看什么 | 这个故障的取值 |
+|---|---|
+| `http2_stream_id`（在 `copilot_stream_network_error` 事件里） | 很高且**严格 +2 递增**，例如 683 → 685 → 687 |
+| `httpx_pool.total` | **1** —— 所有流量复用同一条连接 |
+| `http2_error_code` | **7**（REFUSED_STREAM，`headers=false`）与 **8**（CANCEL，`headers=true` 且 `upstream_idle_seconds` 精确 ≈120.0）**交替出现** |
+| 日志里 `goaway` | **0 次** |
+
+含义：这条连接已经被用到服务端不再接受新流，但服务端**没有发 GOAWAY**，于是 httpcore 的
+`is_available()` 认为它健康，继续把它交给每一个新请求 —— 包括重试。
+
+一行命令：
+
+```bash
+kubectl logs <pod> -n zeno-apps --tail=4000 \
+  | grep -o '"http2_stream_id":[0-9]*\|"http2_error_code":[0-9]*' | tail -20
+```
+
+### 从 2026-10-17 起会自动处理
+
+网关现在会**优雅退休**这条连接：只停止给它分配新流，在途流照常跑完，新请求开新连接。
+确认它生效看两个信号：
+
+```bash
+curl -s https://lb.zeno.ink/metrics | grep copilot_h2_
+# copilot_h2_connections_retired_total{reason="refused_stream"} 1
+# copilot_h2_stream_id_watermark 42          ← 退休后回落
+```
+
+`copilot_h2_stream_id_watermark` 是**故障前就能看见的预警**：连接复用时每请求 +2，默认到
+400 就主动轮换（`COPILOT_H2_RETIRE_STREAM_ID`）。如果它持续攀到 600 以上而没有退休事件，
+说明主动轮换被关掉了或者退休逻辑没生效。
+
+`retirement_reason` 三种：`refused_stream`（服务端拒了）、`prefirst_content_stall`（收到头后
+静默 90 秒）、`stream_id_cap`（我们主动轮换）。
+
+### 不要误判成这几件事
+
+- **不是请求体积问题，压缩请求体没有用。** 2026-10-17 实测：断崖前同样 0.9–3.0 MB 的 body
+  完成了 112 个、`send_to_headers` p50 5.9 秒。体积只是**占用时长**的代理 —— 推理模型的大请求
+  把流按分钟占着，所以连接出问题时倒下的是它们。
+- **不是多路复用压力。** 同一次事件里，在途 ≥3 个请求的 90 次调用传输失败为 0，失败全在
+  在途 1–2 个时。
+- **不是账户坏了。** 同一账户在该窗口累计完成 450+ 请求。
+- **不要用 `/admin/copilot/reset-pool` 当自动修复。** 它重建整个 client，会打断在途响应；
+  手动自救可以，自动触发不行。连接退休就是为了避免这个代价。
+- **不要靠调大 `COPILOT_POOL_KEEPALIVE_EXPIRY` 或超时。** 连接在持续负载下从不空闲，
+  keepalive 到期永远不触发。
+
+### 仍未确认
+
+GitHub 那个上限究竟按流数、连接寿命还是字节数算，以及 `idle=120.0s` 属于哪一层。
+`copilot_h2_stream_id_watermark` 的历史会随时间给出第一个答案。现场证据见
+[2026-10-17 事件回执](reviews/2026-10-17-ghcp-h2-connection/REPORT.md)。

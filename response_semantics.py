@@ -10,7 +10,8 @@ REASONS = ('none', 'context_window_exceeded', 'invalid_input', 'rate_limited',
            'startup_timeout', 'read_timeout', 'write_timeout', 'connection_error',
            'pool_timeout', 'upstream_truncated', 'request_deadline_exceeded',
            'client_disconnected', 'cancelled', 'local_resource_limit',
-           'local_observer_error', 'internal_error', 'local_overload', 'request_body_timeout', 'recovery_preference')
+           'local_observer_error', 'internal_error', 'local_overload', 'request_body_timeout', 'recovery_preference',
+           'identity_conflict', 'identity_mapping_limit', 'identity_transform_error')
 
 
 def exception_reason(exc):
@@ -110,6 +111,13 @@ def reported_usage(payload, api):
                 if type(value) is not int or not 0 <= value < 2**63:
                     return {}
                 result[target] = value
+    if api == 'images':
+        # 图像模型的文本/图像输入与图像输出单价各不相同；缺失就保持缺失。
+        for side in ('input', 'output'):
+            detail = usage.get(f'{side}_tokens_details')
+            value = detail.get('image_tokens') if isinstance(detail, dict) else None
+            if type(value) is int and 0 <= value <= result.get(f'{side}_tokens', 0):
+                result[f'image_{side}_tokens'] = value
     return result
 
 
@@ -139,6 +147,15 @@ def assess_json(payload, api):
                                     'output_limit' if reason == 'max_tokens' else 'none', usage)
     elif api == 'responses':
         if payload.get('status') == 'completed' and isinstance(payload.get('id'), str) and isinstance(payload.get('output'), list):
+            return ResultAssessment('completed', usage=usage)
+    elif api == 'decision':
+        # Microsoft Decision: success is a typed `answers` object, never prose.
+        if isinstance(payload.get('answers'), dict) and payload['answers']:
+            return ResultAssessment('completed', usage=usage)
+    elif api == 'images':
+        # Images API: success is a nonempty `data` list (b64_json or url items).
+        data = payload.get('data')
+        if isinstance(data, list) and data and all(isinstance(d, dict) for d in data):
             return ResultAssessment('completed', usage=usage)
     elif api == 'chat':
         choices = payload.get('choices')

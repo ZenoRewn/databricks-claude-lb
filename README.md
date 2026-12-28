@@ -2,7 +2,7 @@
 
 Author: Zeno Ren
 
-为 Claude Code、OpenAI 兼容客户端和内部工具提供统一的模型网关：接入 Databricks、Azure OpenAI 与 GitHub Copilot，管理端点分流、保守重试、流式协议、用量持久化和运行观测。
+为 Claude Code、OpenAI 兼容客户端和内部工具提供统一的模型网关：接入 Databricks、Azure OpenAI、GitHub Copilot 与 Microsoft Foundry，管理端点分流、保守重试、流式协议、用量持久化和运行观测。
 
 [快速开始](#快速开始) · [配置与客户端](docs/CONFIGURATION.md) · [Dashboard](#dashboard) · [AKS 发布](docs/AKS.md) · [完整文档](docs/README.md)
 
@@ -10,9 +10,12 @@ Author: Zeno Ren
 
 | 渠道 | 客户端入口 | 路由行为 |
 |---|---|---|
-| Databricks Claude | `/v1/messages` | Claude 模型映射、多 workspace 分流 |
-| GitHub Copilot | `/v1/responses`、`/v1/chat/completions` | OpenAI 风格模型优先使用 Copilot；保留账户亲和与有界认证修复 |
+| Databricks Claude | `/v1/messages` | Claude 模型映射、多 workspace 分流；messages 面默认第一跳 |
+| GitHub Copilot | `/v1/responses`、`/v1/chat/completions`、`/v1/messages` | OpenAI 风格模型优先使用 Copilot；保留账户亲和与有界认证修复。能否服务 Claude 取决于账户 SKU |
 | Azure OpenAI | `/v1/responses`、`/v1/chat/completions` | 按已配置 deployment 选择端点；仅在允许的准入/兼容性分支接管 |
+| Foundry Claude | `/v1/messages` | 同一 Foundry 资源的 Anthropic 面，与上一行**分开配置**：协议、鉴权头、模型 id、计费单位都不同。按 CCU 计量，所以费用报未知而非零 |
+
+`/v1/messages` 由三家共同服务（默认 ADB → GHCP → Foundry），优先序可**逐模型**调整。同一模型在三家有三种拼法（`databricks-claude-opus-5-5` / `claude-opus-5.5` / `claude-opus-5-5`），回落时自动改写 —— 拿点号问 Foundry 会 404。见 [三路径证据](docs/reviews/2026-10-17-claude-three-paths/EVIDENCE.md)。
 
 网关提供完整 SSE 帧转发、请求 ID 与分阶段诊断、熔断与半开试探、有界并发和输入预算、参数兼容提示，以及 JSON/MySQL 用量后端。图片可以压缩；超量裁剪默认拒绝，必须明确允许。Chat→Responses 适配保留可支持的工具、schema、refusal 和 incomplete 语义。
 
@@ -72,6 +75,15 @@ OpenAI 兼容客户端使用 `http://127.0.0.1:8000/v1`，API Key 同样使用�
 
 按渠道查看主要指标、模型分布、端点状态和连接池观测；历史页展示持久化用量。支持深浅主题、暂停/手动刷新、明确的失败提示和需要鉴权确认的数据维护。
 
+「密钥与渠道」页是运维面，解锁后分五个子页，每页只做一件事：客户端密钥身份与渠道限制、**模型 → Provider → GHCP 账户的路由规则**、GHCP 账户的启用与能力勾选、上游凭据录入（含网关驱动的 GitHub device flow）、面板密码。
+
+- **锁定时只渲染密码卡片**，被门禁的内容整块不渲染（`display:none`，同时退出 tab 序与无障碍树）。毛玻璃只是卡片自身的观感 —— 模糊本身不是门禁，模糊后的内容仍可 Tab 到并被屏幕阅读器朗读。
+- 解锁用一个独立于 API Key 的面板密码，换到 HttpOnly 会话 cookie 之后**页面脚本不持有任何凭据**；LB API Key 始终可以换同一种会话（也是忘记密码后的回头路）。
+- 路由规则的第三步是**候选矩阵**：选中模型后逐个账户列出「是否接流量」以及**是哪一层摘掉了它**，生效候选在**保存之前**就算出来，空集立即告警。
+- 面板密码可在页面上更改，存的是 **PBKDF2 单向验证器**而不是密码 —— 即使 `LB_CREDENTIAL_KEY` 泄露也推不出密码，代价是**忘记即不可恢复**。
+
+契约与边界见 [解锁契约](docs/CONFIGURATION.md#dashboard-unlock-contract) 与 [改面板密码](docs/CONFIGURATION.md#changing-the-panel-password)，策略叠加关系见 [策略层总览](docs/CONFIGURATION.md#policy-layers-overview)，排除原因的闭集见 [排除原因](docs/CONFIGURATION.md#exclusion-reasons)。
+
 ![Dashboard 桌面预览，合成数据](docs/reviews/2026-09-30-chart-usage-review/dashboard-light.jpg)
 
 *图片为本地合成数据预览，不是生产流量或性能证据。*
@@ -116,7 +128,7 @@ python -m operations.build_identity \
 
 AKS 操作从 [部署指南](docs/AKS.md) 和 [受控发布工具](docs/RELEASE_TOOL.md) 开始。`deploy/k8s/` 是示例形态，**不能整份 apply 覆盖现有生产环境**。单副本发布可能产生维护窗口；需要预先完成备份、排空、恢复材料和业务验收。
 
-最近一次已记录的 AKS 发布为 [2026-10-10 协议保证落地与重放白名单扩展](docs/reviews/2026-10-10-replay-aks/REPORT.md)，应用源码 `5f2463e`。三个常规业务与账本验收通过。该次包含推理 POST 重放白名单自编写以来的首次扩展（`REFUSED_STREAM`，有 RFC 依据、生产未验证）。上游的 120 秒取消、限流与裸失败均未解决。后续文档或代码提交不自动表示线上更新。历次验证与部署结果集中在 [验证索引](docs/reviews/README.md)。
+最近一次已记录的 AKS 发布为 [2026-10-19 Messages 面账户策略](docs/reviews/2026-10-19-messages-account-policy/REPORT.md)，应用源码 `53615db`，维护 78.5 秒，三协议业务探针、账本与清理验收通过。该次修的是一条**已经在生产发生过**的策略绕过：Anthropic Messages 面的候选判断只看 config 声明的 `models` 列表，而 Copilot 账户声明 `models: []`（= all），于是启用态、`allowed_models`、per-model 账户选择与已发现能力**四层全部被跳过** —— 实测一次请求落在运维从未启用的账户上，而诊断同时报它被排除。顺带把 Foundry 与 GHCP-messages 的遥测归因从写死的 databricks 改成各自的 provider。后续文档或代码提交不自动表示线上更新。历次验证与部署结果集中在 [验证索引](docs/reviews/README.md)。
 
 ## 开发
 

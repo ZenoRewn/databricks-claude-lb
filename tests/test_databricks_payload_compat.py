@@ -1,3 +1,4 @@
+from datetime import date
 import asyncio
 import importlib
 import unittest
@@ -5,6 +6,19 @@ import unittest
 import copilot_pricing
 import main
 
+
+
+def expired_promotion_without_successor(model):
+    """GitHub publishes promotional rates with an end date and does not always
+    publish what follows (2026-12-01: Gemini 4 Argon's footnote ends the promo
+    with no «Starting …» price). Pricing it as unknown is the honest answer —
+    the dashboard keeps unknown costs unknown — so the catalog check must not
+    demand a number nobody published. The model must still have been priceable
+    on its last promotional day, so a typo or a dropped table entry still fails.
+    """
+    end = copilot_pricing.PROMOTION_END.get(model)
+    return (end is not None and date.today() > end
+            and copilot_pricing.get_pricing(model, at=end) is not None)
 
 class DatabricksPayloadCompatTests(unittest.TestCase):
     def test_promotes_system_role_messages_to_top_level_system(self):
@@ -146,6 +160,8 @@ class DatabricksPayloadCompatTests(unittest.TestCase):
         只在它返 None 时才回落 MODEL_PRICING。所以两张表任一覆盖即可。
         """
         for m in main.OPENAI_COMPAT_DEFAULT_MODEL_IDS:
+            if not main.get_model_pricing(m) and expired_promotion_without_successor(m):
+                continue
             self.assertTrue(main.get_model_pricing(m) or copilot_pricing.get_pricing(m),
                             msg=f"{m}: neither MODEL_PRICING nor copilot_pricing can price it")
 
@@ -278,7 +294,9 @@ class OpenAICompatTests(unittest.TestCase):
         self.assertEqual(ids, sorted(set(ids)))
         self.assertIn("gpt-4.1", ids)
         self.assertIn("gpt-4o", ids)
-        self.assertIn("gpt-5.5", ids)
+        # gpt-5.5 于 2026-10-26 从 GHCP 下架（404 no provider），已移出核验目录；
+        # 这里改用仍在目录里的条目，断言的是「目录 id 会被收集」而不是某个模型。
+        self.assertIn("gpt-6.1-sol", ids)
         self.assertIn("gpt-5.6-sol", ids)
         self.assertIn("gpt-5.6-luna", ids)
         self.assertIn("gpt-5.6-terra", ids)
@@ -316,7 +334,8 @@ class OpenAICompatTests(unittest.TestCase):
         for entry in payload["data"]:
             self.assertIn("id", entry)
             self.assertEqual(entry["object"], "model")
-        # models 存在但为空（让 codex-cli 满足字段存在检查，跳过 entry schema 校验）
+        # 不带 client_version（非 Codex 调用方）时 models 仍为旧的空数组；
+        # 带版本时的填充见 tests/test_codex_catalog.py。
         self.assertIn("models", payload)
         self.assertEqual(payload["models"], [])
 

@@ -9,3 +9,9 @@ pyyaml>=6.0
 Pillow>=10.0.0
 # MySQL 存储后端（可选，仅 usage_storage.type=mysql 时需要）
 aiomysql>=0.2.0
+# 凭据录入的应用层封装（AES-GCM）；密钥来自 LB_CREDENTIAL_KEY，不入库
+cryptography>=46.0.0
+# Azure OpenAI 端点 auth: aad（Entra / workload identity）；仅该模式下才会导入
+azure-identity>=1.25.0
+# 解压 Codex enable_request_compression 发来的 zstd 请求体（Python 3.12 标准库无 zstd）
+zstandard>=0.25.0

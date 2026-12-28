@@ -1,4 +1,4 @@
-from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops
+from effort_compat import preserve_native_effort, effort_response_headers, databricks_parameter_drops, clamp_responses_effort
 from copilot_pricing import record_estimate as record_copilot_estimate, cost_view as copilot_cost_view, summarize_costs as copilot_cost_summary, get_metadata as copilot_pricing_metadata, PricingRefresh
 from copilot_pricing import estimate_history_reference
 from request_telemetry import (TELEMETRY, RequestTelemetryMiddleware, inference_call,
@@ -9,30 +9,49 @@ from request_telemetry import (TELEMETRY, RequestTelemetryMiddleware, inference_
                                log_context, note_request_context, note_exception,
                                note_local_terminal, note_failure, log_event, note_content_offered)
 from request_telemetry import note_parameter_transforms, require_image_trim_consent, note_reported_model, safe_id, note_stream_end, context_hint_headers
-from chat_adapter import build_payload as build_chat_payload, messages_to_items, tools_to_items, content as chat_content
+from chat_adapter import build_payload as build_chat_payload
+import claude_model_identity as claude_identity
 import model_capabilities
-from model_capabilities import observe_route_budget, estimate_payload
+from model_capabilities import observe_route_budget, estimate_payload, payload_has_image
 from build_metadata import runtime_identity, release_identity
-from safe_diagnostics import (DiagnosticFilter, DiagnosticStreamHandler, DiagnosticTextFormatter, default_handler,
+from safe_diagnostics import (safe_identifier, DiagnosticFilter, DiagnosticStreamHandler, DiagnosticTextFormatter, default_handler,
                               render_metrics as diagnostic_metrics, EVENT_NAMES, transport_details)
 from request_timing import (observed_phase, begin_stream as timing_begin_stream,
-                            end_stream as timing_end_stream, observe_event)
+                            end_stream as timing_end_stream, observe_event,
+                            CURRENT as CURRENT_TIMING)
 from upstream_body import (read_error_body, render_metrics as error_body_metrics,
                            MAX_BYTES as UPSTREAM_ERROR_BODY_MAX_BYTES,
                            TIMEOUT as UPSTREAM_ERROR_BODY_TIMEOUT_SECONDS)
-from request_budget import (RequestBudgetMiddleware, headers_received,
+from request_budget import (RequestBudgetMiddleware, headers_received, remaining_seconds,
+                            retry_within_budget,
                             TOTAL_TIMEOUT as INFERENCE_TOTAL_TIMEOUT_SECONDS,
                             STARTUP_TIMEOUT as UPSTREAM_STARTUP_TIMEOUT_SECONDS)
 from admission import (AdmissionMiddleware, AdmissionError, CURRENT_LEASE,
                        CONTROLLER as INFERENCE_ADMISSION,
-                       BODY_READ_TIMEOUT as REQUEST_BODY_TIMEOUT_SECONDS)
+                       BODY_READ_TIMEOUT as REQUEST_BODY_TIMEOUT_SECONDS,
+                       BODY_IDLE_TIMEOUT as REQUEST_BODY_IDLE_SECONDS)
 from usage_store import (IO_TIMEOUT as USAGE_IO_TIMEOUT_SECONDS,
                          MAX_BUFFER_EVENTS as USAGE_MAX_BUFFER_EVENTS,
                          FLUSH_BATCH_EVENTS as USAGE_FLUSH_BATCH_EVENTS)
 from gateway_lifecycle import sync_drain, DRAIN_MARKER_FILE
+from key_policy import (ALL_PROVIDERS, EXCLUSION_REASONS, PROVIDER_IDS, PROVIDER_LABELS,
+                        KeyPolicyStore,
+                        fingerprint as key_fingerprint, mask as key_mask,
+                        normalise_accounts, normalise_providers, ordered_providers,
+                        parse_routing_baseline)
+from provider_credentials import (CredentialKeyError, CredentialStore, DeviceFlowExpired,
+                                  DeviceFlowRegistry)
 from response_semantics import assess_json, reported_usage, failure_reason, enrich_error, decode_json_response, invalid_stream_type, is_html as is_html_content_type
 from request_telemetry import note_reason
 from cleanup_observability import CLEANUP
+from responses_item_identity import ResponsesItemIdentity, IdentityNormalizationError
+# Before any client exists: every h2 connection must drain on a graceful GOAWAY
+# instead of aborting accepted streams (RFC 7540 §6.8, 2026-12-01 incident).
+import h2_graceful_drain
+import codex_catalog
+import responses_chat_bridge
+import codex_request_compat
+h2_graceful_drain.install()
 """
 Databricks Claude Load Balancer Proxy for Claude Code
 使用 Databricks 原生 Anthropic 端点 (/anthropic/v1/messages)
@@ -45,7 +64,9 @@ import asyncio
 import math
 import base64
 import hashlib
+import hmac
 import json
+import secrets
 import time
 import random
 import logging
@@ -152,6 +173,9 @@ class LBSettings:
     # COPILOT_STRIP_INPUT_ITEM_IDS default true —— 设 false 恢复原样透传，
     # 仅用于排查「怀疑剥离本身造成问题」的场景。
     copilot_strip_input_item_ids: bool
+    # Native Responses message identity compatibility; exact model opt-in.
+    copilot_responses_item_id_mode: str
+    copilot_responses_item_id_models: tuple[str, ...]
     # ---- Copilot 上游 401 的熔断归属 ----
     # COPILOT_STATEFUL_401_NEUTRAL default true —— 携带 opaque state 的请求收到
     # 401 时视为 request-scoped（中性，不计入 endpoint consecutive_errors）。
@@ -196,6 +220,10 @@ class LBSettings:
     otel_exporter_otlp_endpoint: str   # empty = ConsoleSpanExporter
 
     def __post_init__(self):
+        if self.copilot_responses_item_id_mode not in ('off', 'observe', 'stabilize'):
+            raise ValueError('COPILOT_RESPONSES_ITEM_ID_MODE must be off, observe or stabilize')
+        if self.copilot_responses_item_id_mode == 'stabilize' and not self.copilot_strip_input_item_ids:
+            raise ValueError('COPILOT_RESPONSES_ITEM_ID_MODE=stabilize requires COPILOT_STRIP_INPUT_ITEM_IDS=true')
         if not 1 <= self.copilot_recovery_small_input_bytes <= 4 * 1024 * 1024:
             raise ValueError('COPILOT_RECOVERY_SMALL_INPUT_BYTES must be between 1 and 4194304')
         if not math.isfinite(self.copilot_recovery_preference_seconds) or not 0 <= self.copilot_recovery_preference_seconds <= 60:
@@ -240,6 +268,9 @@ class LBSettings:
             copilot_user_agent=_env_str("COPILOT_USER_AGENT", "GitHubCopilotChat/0.30.0"),
             copilot_html_soft_cooldown=_env_float("COPILOT_HTML_SOFT_COOLDOWN", 30.0),
             copilot_strip_input_item_ids=_env_bool("COPILOT_STRIP_INPUT_ITEM_IDS", True),
+            copilot_responses_item_id_mode=_env_str("COPILOT_RESPONSES_ITEM_ID_MODE", "off").strip().lower(),
+            copilot_responses_item_id_models=tuple(dict.fromkeys(
+                value.strip() for value in _env_str("COPILOT_RESPONSES_ITEM_ID_MODELS", "").split(',') if value.strip())),
             copilot_stateful_401_neutral=_env_bool("COPILOT_STATEFUL_401_NEUTRAL", True),
             copilot_opaque_state_recovery=_env_bool("COPILOT_OPAQUE_STATE_RECOVERY", True),
             copilot_session_affinity=_env_bool("COPILOT_SESSION_AFFINITY", True),
@@ -365,7 +396,21 @@ def _csv_env_set(name: str, default: str) -> set:
 
 RESPONSES_ENTRY_POINT = "/v1/responses"
 CHAT_ENTRY_POINT = "/v1/chat/completions"
+DECISION_ENTRY_POINT = "/v1/decision"
 MESSAGES_ENTRY_POINT = "/v1/messages"
+IMAGES_ENTRY_POINTS = ("/v1/images/generations", "/v1/images/edits")
+IMAGE_OPERATIONS = ("generations", "edits")
+
+# GHCP 图像模型。与对话模型是不相交的候选集：上游 `/models` 把它们标成
+# `capabilities.type: "image"`、只声明两个 images 入口；拿它们走 /responses 或
+# /chat/completions 只会换来上游 400，反之亦然（2026-12-17 business seat 实测
+# 对话模型打 images 入口回 400 `model_not_supported`）。快照只存 id，所以「是不是
+# 图像模型」由这张核验表回答 —— 新上的图像模型要补进来，否则它会被当成对话模型。
+COPILOT_IMAGE_MODELS = {
+    # 2026-12-17 zenoren-icloud 实测：generations 200（~7s，b64_json + usage），
+    # edits 以 multipart 与 JSON 两种形状都 200，`stream: true` 回 400。
+    "gpt-image-2.5-flare": IMAGES_ENTRY_POINTS,
+}
 
 # Copilot 端点用 models=[] 通配时，网关无从知道上游服务哪些模型，所以这里给一份
 # 静态目录。它是 **运维人工核验的时点快照，不是供应商能力认证**，上游随时可能
@@ -375,34 +420,79 @@ MESSAGES_ENTRY_POINT = "/v1/messages"
 # gpt-5 / gpt-5-nano / gpt-5-pro / gpt-5.1 / gpt-5.2 / gpt-5-codex / gpt-5.1-codex /
 # o3 / o3-mini / o3-pro / o4-mini / gemini-2.5-pro / gemini-2.5-flash 均 404
 # "rejected model"；gpt-5.6-cyber 是 integrator 限制（400，与模型不存在不同）。
-# gpt-6-astra、kimi-k3 同样被上游拒绝，gpt-5.4-nano 受 integrator 限制，均未收录。
+# gpt-5.4-nano 受 integrator 限制，未收录。
+#
+# **gpt-6-astra 与 kimi-k3 不是「被上游拒绝」** —— 这里曾经那么写，但那一轮核验是在
+# enterprise seat（ZenoRewn）上做的，而这两个模型是 **business seat 独有**，所以得到的
+# 404 是「这个账户没有」而不是「这个模型不存在」。把按账户的事实记成全局的，会让人以为
+# 模型不可用。2026-10-19 实测：business seat（zenoren-icloud）上 `gpt-6-astra` 经
+# `/v1/responses` 正常返回 `completed`，而 `/chat/completions` 回
+# 400 `unsupported_api_for_model`（«not accessible via the /chat/completions endpoint»）
+# —— 它是 Responses-only，不是不可用。两者仍不收录进本表：本表只在**从未发现过能力**的
+# 通配端点上作为上限使用，而它们的可用性按 SKU 分化，拿一张账户无关的表去断言会把
+# enterprise seat 也宣传成能服务它们。
 #
 # 入口差异是实测出来的，不是推断：仅 Responses 的模型在 /chat/completions 上报
-# "not accessible via the /chat/completions endpoint"，gemini-3.8-flash 在
+# "not accessible via the /chat/completions endpoint"，gemini 系列在
 # /responses 上报 "does not support Responses API"。客户端选错入口就是 400。
 OPENAI_COMPAT_DEFAULT_MODELS = {
     # 仅 Responses API
-    "gpt-5-mini":         (RESPONSES_ENTRY_POINT,),
     "gpt-5.3-codex":      (RESPONSES_ENTRY_POINT,),
+    # GHCP 已不再列出 gpt-5.4，但它是每个已配置 Azure OpenAI 端点声明的
+    # deployment，所以这两个入口仍把它路由到 Azure —— 「GHCP 没有」不等于
+    # 「网关不支持」。2026-10-26 实测那一跳回 401（invalid subscription key or
+    # wrong API endpoint）：那是待修的凭据缺陷，不是模型消失，删掉条目只会把
+    # 缺陷藏起来。
     "gpt-5.4":            (RESPONSES_ENTRY_POINT,),
-    "gpt-5.4-mini":       (RESPONSES_ENTRY_POINT,),
-    "gpt-5.5":            (RESPONSES_ENTRY_POINT,),
+    "gpt-5.4-nano":       (RESPONSES_ENTRY_POINT,),
     "gpt-5.6-sol":        (RESPONSES_ENTRY_POINT,),
     "gpt-5.6-terra":      (RESPONSES_ENTRY_POINT,),
+    "gpt-6-astra":        (RESPONSES_ENTRY_POINT,),
     "gpt-6-luna":         (RESPONSES_ENTRY_POINT,),
     "gpt-6-sol":          (RESPONSES_ENTRY_POINT,),
     "gpt-6.1-sol":        (RESPONSES_ENTRY_POINT,),
+    "gpt-6.1-terra":      (RESPONSES_ENTRY_POINT,),
+    "gpt-6.2-astra":      (RESPONSES_ENTRY_POINT,),
+    "gpt-6.2-sol":        (RESPONSES_ENTRY_POINT,),
+    # 2026-12-12 实测：business seat（zenoren-icloud）/v1/responses completed（含
+    # reasoning effort xhigh），/chat/completions 回 400 unsupported_api_for_model。
+    "gpt-6.3-astra":      (RESPONSES_ENTRY_POINT,),
     "grok-4.7":           (RESPONSES_ENTRY_POINT,),
-    "mai-code-1.1-flash": (RESPONSES_ENTRY_POINT,),
     # 两个入口都实测可用
     "gpt-5.6-luna":       (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
-    # 仅 Chat Completions（这几个由 Azure fallback 服务，不在 Copilot 价目表里）
+    # 仅 Chat Completions（前四个由 Azure fallback 服务，不在 Copilot 价目表里）
     "gpt-4.1":            (CHAT_ENTRY_POINT,),
     "gpt-4.1-2025-04-14": (CHAT_ENTRY_POINT,),
     "gpt-4o":             (CHAT_ENTRY_POINT,),
     "gpt-4o-mini":        (CHAT_ENTRY_POINT,),
-    "gemini-3.8-flash":   (CHAT_ENTRY_POINT,),
+    # 2026-12-18 实测（business seat）：上游 /v1/responses 回 400 «does not support
+    # Responses API»，chat 200（含流式）。网关的 Responses 入口由
+    # `responses_chat_bridge` 翻译成 chat 服务（Codex 只说 Responses），所以两个入口都
+    # 声明；关掉桥（RESPONSES_CHAT_BRIDGE_MODELS=""）时 Responses 那一项随之移除。
+    # 同日 grok-4.6 / gemini-3.8-flash / gemini-4-argon 两个入口都回 400
+    # model_deprecated，已移出本表。2026-12-22 mai-code-1.1-flash 从两个账户的 capability
+    # 与官方价目页同时消失，一并移出。
+    "gemini-4-carbon":    (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
+    "gemini-4-hydrogen":  (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
+    "gemini-4-neon":      (RESPONSES_ENTRY_POINT, CHAT_ENTRY_POINT),
 }
+# 2026-10-26 重新核验的结果都在 tests/test_model_catalog.py 里，包括两条**有意
+# 不收录**：`gpt-5.6-sol-fast` 与 `mai-code-2-flash` 实测可用但官方价目页没有它们
+# 的费率（本目录保证每个条目都能被某张表计价）；`kimi-k3` 上游有而网关服务不了，
+# 原因是运维策略（企业号无该能力 + business 号的 allowed_models 不含它），不是
+# 上游缺失。三者都仍可被显式请求。
+
+# Responses → Chat 桥接的模型（逗号分隔；空串 = 关闭）。默认是 2026-12-18 逐个核验过的
+# 三个 gemini-4。名单外的模型在 Responses 入口原样转发，行为与引入桥接前一致。
+RESPONSES_CHAT_BRIDGE_MODELS = frozenset(
+    m.strip().lower() for m in os.getenv(
+        "RESPONSES_CHAT_BRIDGE_MODELS", ",".join(sorted(responses_chat_bridge.DEFAULT_MODELS))).split(",")
+    if m.strip())
+for _model in responses_chat_bridge.DEFAULT_MODELS - RESPONSES_CHAT_BRIDGE_MODELS:
+    # 没有桥就没有 Responses 入口：目录不能宣传一个会 400 的入口。
+    if _model in OPENAI_COMPAT_DEFAULT_MODELS:
+        OPENAI_COMPAT_DEFAULT_MODELS[_model] = tuple(
+            e for e in OPENAI_COMPAT_DEFAULT_MODELS[_model] if e != RESPONSES_ENTRY_POINT)
 
 # 保留 id 视图供既有调用方与测试使用。
 OPENAI_COMPAT_DEFAULT_MODEL_IDS = tuple(OPENAI_COMPAT_DEFAULT_MODELS)
@@ -889,6 +979,44 @@ _STREAM_BUFFER_BUDGET = _RetainedStreamBudget(PER_PROCESS_TOTAL_RETAINED_STREAM_
 _SSE_NEWLINE = re.compile(rb"[\r\n]")
 
 
+def _record_identity_summary(proxy, mode, summary, model, request_id):
+    """One bounded summary per enabled request; IDs and payloads never enter it."""
+    stats = getattr(proxy, 'responses_item_identity_stats', None)
+    if stats is None:
+        stats = proxy.responses_item_identity_stats = {}
+    totals = stats.setdefault(mode, {})
+    values = {key: summary.get(key, 0) for key in ('drift_items', 'rewritten_frames')}
+    values.update(requests=1, rewritten_requests=int(summary.get('rewritten_frames', 0) > 0),
+                  unsupported_requests=int(summary.get('unsupported_events', 0) > 0))
+    for key, value in values.items():
+        totals[key] = totals.get(key, 0) + value
+    reason = summary.get('failure_reason')
+    if reason:
+        totals[reason] = totals.get(reason, 0) + 1
+    totals['peak_mapping_bytes'] = max(totals.get('peak_mapping_bytes', 0), summary.get('peak_mapping_bytes', 0))
+    log_event({'kind': 'copilot_response_identity', 'provider': 'copilot', 'api_type': 'responses',
+               'model': model, 'request_id': request_id, 'identity_mode': mode,
+               'reason': reason or 'none', 'identity_unsupported_reason': summary.get('unsupported_reason'),
+               **{f'identity_{key}': summary.get(key, 0) for key in
+                  ('drift_items', 'rewritten_frames', 'mapped_items', 'aliases',
+                   'peak_mapping_bytes', 'unsupported_events')}})
+
+
+def _preserve_identity_failure_usage(observation, frame):
+    """Retain reported terminal usage without offering/settling a successful terminal."""
+    if observation is None:
+        return
+    try:
+        _, data, _ = _parse_sse_event_block(frame.decode('utf-8-sig', errors='replace'), responses=True)
+        if data and data.get('type') in ('response.completed', 'response.failed', 'response.incomplete'):
+            response = data.get('response')
+            if isinstance(response, dict):
+                observation._usage(response.get('usage'))
+    except Exception:
+        # Usage observation must not mask the original local compatibility error.
+        log_event({'kind': 'copilot_response_identity_usage_error', 'reason': 'identity_transform_error'})
+
+
 class _SSEFramer:
     """Complete original-wire frames only; CRLF/CR/LF and split UTF-8/BOM.
 
@@ -1224,6 +1352,8 @@ class _SSEObservation:
         self.terminal = None
         self.finish_reason = None
         self.neutral = False
+        self.upstream_error_code = None
+        self.upstream_error_type = None
         self.usage = {}
         self.usage_recorded = False
         self.input_tokens = self.output_tokens = self.cache_read_tokens = self.cache_creation_tokens = 0
@@ -1328,6 +1458,9 @@ class _SSEObservation:
             self.terminal = "error"
             error = data.get("error", data)
         if isinstance(error, dict):
+            # Bounded identifiers only; never the upstream message text.
+            self.upstream_error_code = safe_identifier(str(error.get('code') or ''), 'unknown') if error.get('code') is not None else None
+            self.upstream_error_type = safe_identifier(str(error.get('type') or ''), 'unknown') if error.get('type') is not None else None
             reason = failure_reason({'error':error})
             note_failure(reason, origin='upstream_stream')
             # Narrow request-local evidence only. Auth/quota/overload/server and
@@ -1400,6 +1533,9 @@ MODEL_PRICING = {
     # ---------- Anthropic Claude ----------
     "fable-5-1":  {"input": 10.00, "output": 50.00, "cache_write": 12.50, "cache_read": 0.25},
     "fable-5":    {"input": 10.00, "output": 50.00, "cache_write": 12.50, "cache_read": 1.00},
+    # 5.6 与 5.5 同价（2026-12-28 核对官方价目页）；不收录会被子串 "opus-5" 按 $5/$25 计。
+    "opus-5-6":   {"input": 4.00, "output": 20.00, "cache_write": 5.00, "cache_read": 0.20},
+    "sonnet-5-6": {"input": 2.00, "output": 10.00, "cache_write": 2.50, "cache_read": 0.10},
     "opus-5-5":   {"input": 4.00, "output": 20.00, "cache_write": 5.00, "cache_read": 0.20},
     "opus-5":     {"input": 5.00, "output": 25.00, "cache_write": 6.25, "cache_read": 0.50},
     "opus-4-8":   {"input": 5.00, "output": 25.00, "cache_write": 6.25, "cache_read": 0.50},   # 2026 legacy tier
@@ -1459,6 +1595,13 @@ MODEL_PRICING = {
     "o3":      {"input": 2.00, "output": 8.00, "cache_write": 0.0, "cache_read": 0.50},
     "o1":      {"input": 15.00, "output": 60.00, "cache_write": 0.0, "cache_read": 7.50},
 
+    # ---------- Microsoft Decision（Azure Foundry 判定模型） ----------
+    # Azure Retail Prices API，eastus2「Decision 1.1 Gl 1M Tokens」= $0.042 / 1M，
+    # 输入输出同价（2026-11-26 核对；DataZone 部署为 0.046–0.05，本表只收 Global）。
+    # key 用对外名 `mai-decision-1.1`：子串匹配，`Decision-1.1` 这类部署名不会命中，
+    # 所以对外名与部署名分开配置时用量按对外名记账。
+    "mai-decision-1.1": {"input": 0.042, "output": 0.042, "cache_write": 0.0, "cache_read": 0.0},
+
     # ---------- Google Gemini（GHCP 提供） ----------
     "gemini-2.5-pro":   {"input": 1.25, "output": 10.00, "cache_write": 0.0, "cache_read": 0.125},
     "gemini-2.5-flash": {"input": 0.30, "output": 2.50,  "cache_write": 0.0, "cache_read": 0.075},
@@ -1492,11 +1635,85 @@ def calculate_cost(model_name: str, input_tokens: int, output_tokens: int,
 
 
 def historical_model_cost(model, stats):
-    """Price a read-only aggregate view without claiming a provider or past tariff."""
+    """Price a read-only aggregate view, per attributed provider where known.
+
+    `by_provider` exists because the recorded name cannot always say which
+    upstream served the request: `claude-opus-5` is spelled **identically** by
+    GHCP and Foundry. Pricing them alike套 the wrong tariff on one of them, and
+    Foundry's CCU metering has no per-token price at all — so an attributed
+    Foundry segment stays unknown rather than borrowing GHCP's tiers.
+
+    Rows written before attribution existed carry no `by_provider` and keep the
+    original name-based behaviour exactly, so no stored row changes basis.
+    """
+    breakdown = stats.get('by_provider')
+    if not breakdown:
+        return _historical_cost_by_name(model, stats)
+    segments = []
+    for provider in sorted(breakdown):
+        pstats = breakdown[provider]
+        if provider in _PROVIDERS_WITHOUT_LIST_PRICING:
+            requests = pstats.get('requests', 0)
+            covered = requests if type(requests) is int and requests >= 0 else 0
+            segments.append({'known_cost_subtotal_usd': 0, 'known_cost_subtotal_max_usd': 0,
+                             'priced_requests': 0, 'unpriced_requests': covered,
+                             'pricing_status': 'unknown', 'pricing_basis': 'ccu_not_per_token',
+                             'estimate_kind': 'unknown', 'pricing_reason': 'ccu_metered_upstream'})
+        else:
+            segments.append(_historical_cost_by_name(model, pstats, provider=provider))
+    statuses = {s['pricing_status'] for s in segments}
+    complete = statuses == {'complete'}
+    bases = {s['pricing_basis'] for s in segments}
+    lower = sum(s['known_cost_subtotal_usd'] for s in segments)
+    upper = sum(s['known_cost_subtotal_max_usd'] for s in segments)
+    return {**stats,
+            'estimated_cost_usd': lower if complete and lower == upper else None,
+            'estimated_cost_min_usd': lower if complete else None,
+            'estimated_cost_max_usd': upper if complete else None,
+            'pricing_status': 'complete' if complete else
+                              'unknown' if statuses == {'unknown'} else 'partial',
+            'pricing_basis': bases.pop() if len(bases) == 1 else 'mixed_provider_basis',
+            'estimate_kind': 'point' if complete and lower == upper else
+                             'unknown' if statuses == {'unknown'} else 'partial',
+            'pricing_reason': 'per_provider_attribution',
+            'priced_requests': sum(s['priced_requests'] for s in segments),
+            'unpriced_requests': sum(s['unpriced_requests'] for s in segments),
+            'known_cost_subtotal_usd': lower, 'known_cost_subtotal_max_usd': upper}
+
+
+def _historical_cost_by_name(model, stats, *, provider=None):
+    """The original name-based basis — the fallback for legacy rows.
+
+    `provider` is only used to pick how `input_tokens` counts cache. Copilot
+    speaks **two** protocols: the OpenAI-style entries report inclusive input,
+    while `/v1/messages` (served since 2026-10-17) reports the Anthropic shape
+    where input excludes cache. The daily ledger has no `api_type` column, so
+    the model's **identity** stands in for it: a Claude model attributed to
+    Copilot was served by the messages pool, because the OpenAI-style entries
+    reject `claude-*` unless an operator opts that one model in.
+
+    That opt-in is the stated boundary: such a row reports inclusive input and
+    would be priced on the exclusive basis, overstating it by the cached
+    portion. It is a narrow, explicitly-configured case, and the alternative —
+    pricing every GHCP messages day as «unknown», which is what happened until
+    2026-10-19 — is worse than a documented edge.
+    """
+    messages_basis = (provider == 'copilot'
+                      and claude_identity.canonical(model) is not None)
+    basis = 'exclusive_input' if messages_basis else 'inclusive_input'
     # Anthropic input excludes caches; the OpenAI-style adapters report inclusive
-    # input. Daily storage has no provider column, so do not infer the provider.
-    anthropic = model.lower().startswith(('databricks-', 'claude-', 'opus-', 'sonnet-', 'haiku-', 'fable-'))
-    quote = None if anthropic else estimate_history_reference(model, stats)
+    # input. Daily storage has no provider column, so the recorded name is the
+    # only signal — and the two channels use different names: Databricks records
+    # the mapped `databricks-` form while Copilot records its own id.
+    #
+    # A bare `claude-*` row therefore comes from Copilot and must be priced on
+    # the Copilot basis, not the public Anthropic API price. Verified against
+    # production on 2026-10-12: usage_daily held 14 Claude rows, every one
+    # `databricks-` prefixed, and zero bare `claude-*` rows, so no existing row
+    # changes basis here. Bare family names (opus-/sonnet-/…) stay on the
+    # Anthropic basis — those are legacy Databricks aliases, not Copilot ids.
+    anthropic = model.lower().startswith(('databricks-', 'opus-', 'sonnet-', 'haiku-', 'fable-'))
+    quote = None if anthropic else estimate_history_reference(model, stats, basis=basis)
     requests = stats.get('requests', 0)
     if quote is None:
         normalized = re.sub(r'(?<=\d)\.(?=\d)', '-', model.lower())
@@ -1534,7 +1751,12 @@ def historical_model_cost(model, stats):
 def historical_cost_summary(models):
     rows = list(models.values())
     complete = all(s['pricing_status'] == 'complete' for s in rows)
-    known = any(s['pricing_status'] == 'complete' for s in rows)
+    # A per-provider row can be `partial` — half GHCP (priceable), half Foundry
+    # (CCU, unknown) — and it still carries a real known subtotal. Counting only
+    # `complete` would report the whole day as unknown and drop that subtotal,
+    # which is the opposite of «unknown stays unknown, partial keeps its known
+    # subtotal».
+    known = any(s['pricing_status'] in ('complete', 'partial') for s in rows)
     lower = sum(s['known_cost_subtotal_usd'] for s in rows)
     upper = sum(s['known_cost_subtotal_max_usd'] for s in rows)
     return {'estimated_total_cost_usd': lower if complete and lower == upper else None,
@@ -1890,7 +2112,7 @@ def trim_excess_images(payload, max_count: Optional[int] = None) -> int:
 
     if len(image_locations) <= max_count:
         return 0
-    require_image_trim_consent()
+    require_image_trim_consent(len(image_locations), max_count)
 
     # Remove oldest (earliest in traversal), keep the last max_count
     to_remove = image_locations[:-max_count]
@@ -2114,7 +2336,10 @@ async def prepare_images_async(payload, *, route: str) -> dict:
 class WorkspaceEndpoint:
     name: str
     api_base: str
-    token: str
+    # repr=False：凭据绝不能出现在 repr 里。任何 `logger.info(f"{endpoint}")`、
+    # 异常回溯或 dataclass 默认 repr 都会把它带进日志 —— 2026-10-17 一次只读诊断
+    # 打印 endpoint 时就实测泄漏过一次 long-lived token。
+    token: str = field(repr=False)
     weight: int = 1
     
     active_requests: int = field(default=0, repr=False)
@@ -2151,11 +2376,30 @@ class WorkspaceEndpoint:
     upstream_html_events_total: int = field(default=0, repr=False)
     # Append new configuration fields to preserve legacy positional callers.
     models: list = field(default_factory=list)
+    # Which provider this endpoint belongs to, and how it wants to be
+    # authenticated. Both Databricks and Microsoft Foundry serve Anthropic
+    # Messages at `{api_base}/anthropic/v1/messages`; the difference is the
+    # header. Foundry rejects `api-key` with 401 despite its documentation
+    # listing it — verified 2026-10-17 — so `x-api-key` is the one to send.
+    provider: str = 'databricks'
+    auth_style: str = 'bearer'
+    anthropic_version: Optional[str] = None
+    # Databricks 专用：'token' 用静态 PAT；'aad' 用 workload identity 换 Entra token。
+    auth: str = 'token'
+    # Databricks 专用：本工作区经 Unity Gateway 服务的模型（`databricks-claude-*` 拼法）。
+    # 可用性按工作区不同（2026-12-28 eastus 没有 5.6，其余八个有），所以由运维逐端点声明。
+    unity_gateway_models: list = field(default_factory=list)
 
     def __post_init__(self):
+        if (not isinstance(self.unity_gateway_models, list)
+                or not all(isinstance(m, str) and m.startswith('databricks-claude-')
+                           for m in self.unity_gateway_models)):
+            raise ValueError('unity_gateway_models must be a list of databricks-claude-* model names')
         if not isinstance(self.models, list) or not all(isinstance(m, str) and m.strip() for m in self.models):
             raise ValueError('Databricks models must be a list of nonempty native model names')
         self.models = [m.strip().lower() for m in self.models]
+        if self.auth_style not in ('bearer', 'x-api-key'):
+            raise ValueError('Anthropic Messages endpoints authenticate with bearer or x-api-key')
 
 
 @dataclass
@@ -2165,6 +2409,16 @@ class AzureOpenAIEndpoint:
     api_key: str
     deployments: list = field(default_factory=list)  # 可服务的模型/部署列表
     weight: int = 1
+    # 'key' 走 `api-key` 头；'aad' 走 Entra（workload identity）bearer token。
+    # 资源被策略设置 disableLocalAuth 后 key 一律 401，只能用 'aad'。
+    auth: str = 'key'
+    # 判定类部署（Microsoft Decision）：对外模型名 -> 部署名。它们只说
+    # `/providers/microsoft/v1/systemone`，与 `deployments`（chat/responses）是两个
+    # 不相交的候选集 —— 混进去会让两个生成式入口把请求发给一个只会回 404 的部署。
+    decision_deployments: dict = field(default_factory=dict)
+    # 图像类部署（gpt-image-*）：对外名 -> 部署名，只说 `/openai/v1/images/*`。
+    # 与上面两张表同理，是第三个不相交的候选集。
+    image_deployments: dict = field(default_factory=dict)
 
     # 运行时统计字段（与 WorkspaceEndpoint 保持一致）
     active_requests: int = field(default=0, repr=False)
@@ -2230,6 +2484,314 @@ COPILOT_AUTH_DIR = Path.home() / ".config" / "databricks-claude-lb"
 COPILOT_LEGACY_AUTH_FILE = Path.home() / ".config" / "copilot-lb" / "auth.json"
 
 
+AZURE_V1_PATHS = {"responses": "/openai/v1/responses", "chat": "/openai/v1/chat/completions"}
+# Microsoft Decision 的唯一入口（Learn 文档，2026-11-26 对 eastus2 实测 200）。它不是
+# OpenAI v1 面的一部分，所以不进上表 —— 那张表的约定是「全部在 /openai/v1/ 下」。
+AZURE_DECISION_PATH = "/providers/microsoft/v1/systemone"
+
+
+AZURE_AUTH_MODES = ('key', 'aad')
+DATABRICKS_AUTH_MODES = ('token', 'aad')
+# Azure Databricks 的固定 Entra 应用 id（全租户通用）。
+DATABRICKS_ENTRA_SCOPE = '2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default'
+_AZURE_CREDENTIAL = None
+
+
+def _azure_credential():
+    """进程内共享一个 DefaultAzureCredential：它自带 token 缓存，按请求新建会让缓存失效。"""
+    global _AZURE_CREDENTIAL
+    if _AZURE_CREDENTIAL is None:
+        from azure.identity import DefaultAzureCredential
+        _AZURE_CREDENTIAL = DefaultAzureCredential()
+    return _AZURE_CREDENTIAL
+
+
+async def azure_auth_headers(endpoint) -> dict:
+    """Azure OpenAI 请求头的唯一收口；三个调用点（首发与两条重试路径）共用。
+
+    get_token 是同步调用（缓存命中时不发网络请求），放到线程里避免阻塞事件循环。
+    """
+    if getattr(endpoint, 'auth', 'key') == 'aad':
+        token = await asyncio.to_thread(
+            _azure_credential().get_token, 'https://cognitiveservices.azure.com/.default')
+        return {"Authorization": f"Bearer {token.token}", "Content-Type": "application/json"}
+    return {"api-key": endpoint.api_key, "Content-Type": "application/json"}
+
+
+def _azure_models_for(endpoint, api_type=None):
+    """端点在这个协议面上能服务的模型名：判定面与生成面是不相交的两张表。"""
+    if api_type == 'decision':
+        return getattr(endpoint, 'decision_deployments', None) or {}
+    if api_type == 'images':
+        return getattr(endpoint, 'image_deployments', None) or {}
+    return endpoint.deployments
+
+
+def _image_models() -> set:
+    """图像模型的全集：GHCP 核验表 ∪ Azure 运维声明的 image_deployments。"""
+    endpoints = getattr(getattr(azure_proxy, "load_balancer", None), "endpoints", None) or []
+    return set(COPILOT_IMAGE_MODELS) | {m for ep in endpoints
+                                        for m in (getattr(ep, "image_deployments", None) or {})}
+
+
+DECISION_QUESTION_TYPES = ('noul', 'choice', 'score')
+
+
+def decision_request_error(body) -> Optional[str]:
+    """`/v1/decision` 请求体的形状校验；合法返回 None。
+
+    只挡**确定**会失败或网关服务不了的形状（问题类型、空问题集、流式），具体语义
+    （criteria 的写法、图片引用）留给上游判 —— 在这里重写一份上游的校验只会漂移。
+    """
+    if not isinstance(body, dict):
+        return 'JSON body must be an object'
+    if not isinstance(body.get('model'), str) or not body['model'].strip():
+        return 'model must be a nonempty string'
+    if not isinstance(body.get('state'), (str, dict, list)):
+        return 'state must be text or JSON'
+    questions = body.get('questions')
+    if not isinstance(questions, dict) or not questions:
+        return 'questions must be a nonempty object'
+    for name, question in questions.items():
+        if not isinstance(question, dict) or question.get('type') not in DECISION_QUESTION_TYPES:
+            return f'questions[{name!r}].type must be one of {DECISION_QUESTION_TYPES}'
+    if 'assets' in body and not isinstance(body['assets'], dict):
+        return 'assets must be an object'
+    if body.get('stream'):
+        return 'decision models do not stream'
+    return None
+
+
+def _image_request_error(message: str) -> HTTPException:
+    note_failure('invalid_input', origin='client')
+    return HTTPException(status_code=400, detail={"error": {"code": "invalid_request", "message": message}})
+
+
+@dataclass
+class ImageRequest:
+    """`/v1/images/*` 的请求体，JSON 或 multipart 两种形状之一。
+
+    两个上游（GHCP、Azure）都只需要改写 `model` 一个字段，其余原样透传：
+    multipart 的文件部分按字节转发，不解码、不重压缩 —— 重写一份上游的图片
+    校验只会漂移。`files` 是 (字段名, 文件名, 字节, content-type) 的有序列表，
+    保留顺序与重复字段名（`image[]` 多图编辑）。
+    """
+    fields: dict
+    files: list = field(default_factory=list)
+    multipart: bool = False
+
+    @property
+    def model(self) -> str:
+        return self.fields["model"]
+
+    @property
+    def has_image(self) -> bool:
+        return bool(self.files) or model_capabilities.payload_has_image(self.fields)
+
+    @classmethod
+    def from_json(cls, body) -> "ImageRequest":
+        if not isinstance(body, dict):
+            raise _image_request_error("JSON body must be an object")
+        return cls._validated(dict(body), [], False)
+
+    @classmethod
+    def from_multipart(cls, raw: bytes, content_type: str) -> "ImageRequest":
+        from email.parser import BytesParser
+        from email import policy
+        try:
+            message = BytesParser(policy=policy.HTTP).parsebytes(
+                b"Content-Type: " + content_type.encode("latin-1") + b"\r\n\r\n" + raw)
+            parts = list(message.iter_parts()) if message.is_multipart() else []
+        except Exception:
+            parts = []
+        if not parts:
+            raise _image_request_error("Malformed multipart/form-data body")
+        fields, files = {}, []
+        for part in parts:
+            name = part.get_param("name", header="content-disposition")
+            if not name:
+                raise _image_request_error("Every multipart part needs a name")
+            payload = part.get_payload(decode=True) or b""
+            filename = part.get_filename()
+            if filename is None:
+                charset = part.get_content_charset() or "utf-8"
+                try:
+                    fields[name] = payload.decode(charset)
+                except (LookupError, UnicodeDecodeError):
+                    raise _image_request_error(f"Field {name!r} is not valid {charset}") from None
+            else:
+                # RFC 7578：缺省是 application/octet-stream，不是 email 库默认的 text/plain。
+                ctype = part.get_content_type() if part.get("content-type") else "application/octet-stream"
+                files.append((name, filename, payload, ctype))
+        return cls._validated(fields, files, True)
+
+    @classmethod
+    def _validated(cls, fields: dict, files: list, multipart: bool) -> "ImageRequest":
+        model = fields.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise _image_request_error("model must be a nonempty string")
+        stream = fields.get("stream")
+        if stream is True or (isinstance(stream, str) and stream.strip().lower() == "true"):
+            # 2026-12-17 GHCP 实测回 400 "streaming image generation is not supported"。
+            raise _image_request_error("image models do not stream")
+        return cls(fields, files, multipart)
+
+    def encode(self, upstream_model: str) -> tuple:
+        """(content bytes, 内容相关请求头)；只把 model 换成上游部署名。"""
+        fields = {**self.fields, "model": upstream_model}
+        if not self.multipart:
+            return json.dumps(fields).encode(), {"Content-Type": "application/json"}
+        # 文本字段也以 (None, value) 走 files：没有文件时 httpx 会把 data= 编成
+        # urlencoded，改变了调用方选的线上格式。
+        request = httpx.Request(
+            "POST", "http://lb.invalid",
+            files=[(k, (None, v if isinstance(v, str) else json.dumps(v))) for k, v in fields.items()]
+            + [(name, (filename, data, ctype)) for name, filename, data, ctype in self.files])
+        return request.read(), {"Content-Type": request.headers["content-type"]}
+
+    def log_view(self) -> dict:
+        return {"model": self.model, "multipart": self.multipart, "files": len(self.files)}
+
+
+def azure_request_url(endpoint, api_type: str, operation: Optional[str] = None) -> str:
+    """Azure Foundry 的 v1 GA 请求 URL。
+
+    v1 GA **不带 `api-version`**，部署名作为 body 里的 `model` 而非 URL 路径的一段
+    （Microsoft api-version lifecycle 文档，2026-10-13 核对）。body 原样透传且已含
+    model —— Responses 路径本来就依赖这一点，所以 chat 切过来不需要改造 body。
+
+    三个调用点（首发与两条重试路径）共用这里，避免再出现版本号只改了一半的情况。
+    """
+    if api_type == 'images':
+        path = f"/openai/v1/images/{operation}" if operation in IMAGE_OPERATIONS else None
+    else:
+        path = AZURE_DECISION_PATH if api_type == 'decision' else AZURE_V1_PATHS.get(api_type)
+    if path is None:
+        raise ValueError(f'unsupported Azure api_type: {api_type!r}')
+    return f"{str(endpoint.endpoint).rstrip('/')}{path}"
+
+
+def _copilot_account_policy(name: str) -> dict:
+    """账户的生效策略视图；无存储时等价于「启用且不限制」。"""
+    store = key_policy_store
+    if store is None:
+        return {"enabled": True, "enabled_decided": False, "allowed_models": None,
+                "capability": (), "capability_at": None, "configured": False}
+    return store.account_policy(name)
+
+
+def _copilot_account_exclusion_reason(name: str, model: str) -> Optional[str]:
+    """账户侧策略把这个账户从该模型上摘掉的原因，没摘掉则 None。
+
+    策略存储未配置或从未加载成功时一律放行（返回 None），既有配置行为不变。
+    """
+    store = key_policy_store
+    if store is None:
+        return None
+    return store.account_exclusion_reason(name, model)
+
+
+def _copilot_account_allows(name: str, model: str) -> bool:
+    """运行时 Copilot 账户策略：禁用或未勾选则移出候选，只做减法。
+
+    策略存储未配置或从未加载成功时一律放行，既有配置行为不变。定义在
+    CopilotEndpoint 之前，因为 supports() 会调用它。
+    """
+    return _copilot_account_exclusion_reason(name, model) is None
+
+
+def _copilot_model_selection_reason(model: str, name: str) -> Optional[str]:
+    """per-model 账户选择把这个账户摘掉的原因，没摘掉则 None。
+
+    运行时的 per-model 账户选择只做减法。它与 `_copilot_account_exclusion_reason`
+    是同一件事的两个方向 —— 那个回答「这个账户允许哪些模型」，这个回答「这个模型
+    用哪些账户」，两者取交集。从模型侧表达一次意图不该要求去改每个账户的
+    allowlist（那会连带动到别的模型）。
+
+    筛的是**同一 provider 内的哪个账户**，不是哪个 provider，所以 provider 级的
+    Copilot 优先 → Azure fallback 不受影响。选到的账户都服务不了该模型时，
+    Copilot 候选集为空，请求按既有逻辑落到 Azure —— 与那些账户全部熔断同效。
+
+    存储未配置或从未加载成功时一律返回 None，即回落配置基线（不限定）。
+    """
+    store = key_policy_store
+    if store is None:
+        return None
+    return store.model_accounts_exclusion_reason(model, name)
+
+
+def _copilot_account_enabled(endpoint) -> bool:
+    """账户是否在服务中：配置是基线，运维的显式决定接管之后的状态。
+
+    这是全项目统一的那条降级规则的一个实例：**overlay 缺失或未加载时回落到
+    配置基线**。provider allowlist 回落到「config 配了哪些 provider」、模型偏好
+    回落到默认顺序、allowed_models 回落到 config 的 models 列表 —— 它们看着像
+    fail-open 只是因为那些基线恰好宽松。这里的基线是 ``enabled: false``，所以
+    同一条规则给出的是「保持 inert」，不是例外。
+
+    合并发生在这里而不是 key_policy，因为策略存储不认识配置 —— 它只知道运维
+    做过什么决定。两个方向都由存储裁决：启用能抬起 inert 基线，停用也能压下
+    启用的基线。判据是 ``enabled_decided`` 而非「有记录」：发现能力也会建记录，
+    拿它当启用依据会让一次只读的上游查询把账户推上线。
+    """
+    policy = _copilot_account_policy(getattr(endpoint, "name", ""))
+    if policy.get("enabled_decided"):
+        return policy["enabled"]
+    return bool(getattr(endpoint, "enabled_in_config", True))
+
+
+# 「还没发现过能力」不在这个集合里，这是有意的：没有 capability 的账户服务
+# **所有**模型，那是通配而不是排除。它是启用前该看见的警告，由
+# `capability_known` 单独表达 —— 塞进排除原因会让诊断说反话。
+COPILOT_EXCLUSION_REASONS = EXCLUSION_REASONS | {
+    # 配置声明 inert、运维还没决定过。与 account_disabled 分开报：后者是
+    # 有人关过，前者是从没开过，两者指向不同的下一步。
+    'account_never_enabled',
+    # config 的 models 列表。唯一一个要改配置 + 滚动重启才能解决的，
+    # 所以不能混进那些改一下勾选就生效的 overlay 原因里。
+    'not_in_configured_models',
+    'api_type_unsupported',
+}
+
+
+def _copilot_support_reason(endpoint, model, api_type=None, *,
+                           ignore_model_selection: bool = False) -> Optional[str]:
+    """哪一层把这个账户从该模型的候选里摘掉；None = 它在候选里。
+
+    这是候选判断的**唯一实现**，`supports()` 退化成「没有原因」。反过来写
+    （supports 判断、另一个函数解释）会产出两份策略逻辑，而漂移的那份恰好是
+    被人当真的诊断 —— 那比没有诊断更糟。
+
+    `ignore_model_selection=True` 回答的是「若把它选上，它能服务吗」。
+    Dashboard 用它预览**尚未保存**的勾选：服务端给出「能否服务」，客户端只做
+    一次平凡的交集，不必复制任何策略。它只跳过这一层，其余层照常生效。
+
+    分支顺序即诊断优先级，并与下面 `supports()` 原先的 and 链逐项对应。
+    """
+    if not _copilot_account_enabled(endpoint):
+        policy = _copilot_account_policy(getattr(endpoint, "name", ""))
+        return 'account_disabled' if policy.get("enabled_decided") else 'account_never_enabled'
+    if not ignore_model_selection:
+        reason = _copilot_model_selection_reason(model, endpoint.name)
+        if reason:
+            return reason
+    reason = _copilot_account_exclusion_reason(endpoint.name, model)
+    if reason:
+        return reason
+    if endpoint.models and model not in endpoint.models:
+        return 'not_in_configured_models'
+    if api_type is None:
+        return None
+    # 图像模型与对话模型互不相通：任何一侧走错入口都只会换来上游 400。
+    # `api_types` 只约束两个对话入口，图像入口不受它限制。
+    is_image = model in _image_models()
+    if api_type == 'images':
+        return None if is_image else 'api_type_unsupported'
+    if api_type not in endpoint.api_types or is_image:
+        return 'api_type_unsupported'
+    return None
+
+
 def _validate_copilot_api_types(value):
     if (not isinstance(value, (list, tuple)) or not value
             or any(not isinstance(v, str) or v not in ("responses", "chat") for v in value)
@@ -2241,16 +2803,25 @@ def _validate_copilot_api_types(value):
 @dataclass
 class CopilotEndpoint:
     name: str
-    github_token: str  # long-lived OAuth token（device flow 拿到的；运行时可被 reload_github_token 替换）
+    # repr=False 同 WorkspaceEndpoint.token：凭据绝不进 repr。
+    github_token: str = field(repr=False)  # long-lived OAuth token（device flow 拿到的；运行时可被 reload_github_token 替换）
     weight: int = 1
     # 可选限定模型；空列表 = 接受所有模型，遇到不支持的 400 再降级 Azure
+    # 初始启用态见文件末尾的 enabled_in_config（追加在那里以保留位置参数顺序）。
     models: list = field(default_factory=list)
 
     def __post_init__(self):
         self.api_types = _validate_copilot_api_types(self.api_types)
 
     def supports(self, model, api_type=None):
-        return (not self.models or model in self.models) and (api_type is None or api_type in self.api_types)
+        # 运行时账户策略放在这里，而不是逐个调用点 —— supports() 是所有候选判断
+        # 的唯一收口（含会话亲和用的「配置态合格集合」）。漏掉亲和那一处会让
+        # 已禁用账户仍参与哈希，再回落时把所有会话重新洗牌。
+        #
+        # 条件本体住在 `_copilot_support_reason` 里：Dashboard 要说出是哪一层
+        # 摘掉了某个账户，而那个解释必须和这里是同一份代码。收口没有变 ——
+        # 新的筛选条件仍然只能加在那个函数里，加别处一样会漏掉亲和。
+        return _copilot_support_reason(self, model, api_type) is None
 
     # long-lived token 来源记录（用于运行时按需重读，支持 K8s Secret rotation）
     # 形如 {"type": "env", "key": "GITHUB_COPILOT_TOKEN_1"}
@@ -2304,6 +2875,11 @@ class CopilotEndpoint:
     upstream_html_events_total: int = field(default=0, repr=False)
     # Append to preserve legacy positional construction of existing fields.
     api_types: tuple = ("responses", "chat")
+    # 配置声明的初始启用态。写 false 表示「部署但不投入服务」：端点照常构建、
+    # 在 /admin/copilot/accounts 里可见可操作，但在被显式启用前不进任何候选集。
+    # 这是账户唯一「先落地再启用」的途径 —— token 来自只读 Secret 挂载，端点又
+    # 只在启动时构建，所以不写进配置就根本没有可供 Dashboard 操作的对象。
+    enabled_in_config: bool = True
 
 
 @dataclass
@@ -2351,6 +2927,11 @@ def _account_assessed_usage(instance, endpoint, model, elapsed, api_type, outcom
                   generation_outcome=outcome,usage_fields=list(usage))
     if api_type != 'messages':
         kwargs['api_type'] = api_type
+    if api_type == 'images':
+        # 账本字段不变；文本/图像拆分只供 GHCP 实时估算使用。
+        kwargs['usage_fields'] = [k for k in usage if k in values]
+        if isinstance(instance, CopilotProxy):
+            kwargs['image_tokens'] = (usage.get('image_input_tokens'), usage.get('image_output_tokens'))
     _record_usage_best_effort(instance,endpoint,model,values['input_tokens'],values['output_tokens'],elapsed,**kwargs)
 
 
@@ -2506,6 +3087,109 @@ def _replay_safe_transport_failure(exc):
             and details.get('http2_error_code') == 7)
 
 
+def _protocol_evidence_retires_connection(exc) -> bool:
+    """Does this failure prove the **connection** will refuse further streams?
+
+    Only a remote REFUSED_STREAM does. RFC 7540 §8.1.4 makes it a statement
+    about the connection — the stream closed before any processing — whereas
+    CANCEL, INTERNAL_ERROR and the rest describe one stream's fate and say
+    nothing about the next one. A locally initiated reset proves nothing about
+    the peer, and a GOAWAY already retires the connection inside httpcore.
+
+    This shares its evidence with `_replay_safe_transport_failure` today but
+    answers a different question: that one decides whether replaying is safe,
+    this one whether replaying on the *same connection* is pointless. On
+    2026-10-17 both were true and only the first was acted on, so three
+    requests each retried onto the connection that had just refused them
+    (streams 685→689, 695→699, 697→701) and doubled the circuit's error count.
+    """
+    details = transport_details(exc)
+    return (details['protocol_error_kind'] == 'http2_stream_reset'
+            and details.get('http2_error_code') == 7)
+
+
+def _h2_pooled_connections(client):
+    """Pooled HTTP/2 connection objects behind an httpx client.
+
+    Private httpx/httpcore attributes by necessity: there is no public API for
+    "stop giving this connection new streams", and the only public alternative —
+    rebuilding the client — aborts unrelated live streams. The shape is pinned
+    by `tests/test_h2_connection_lifecycle.py::PoolContractTests` so a library
+    upgrade fails there rather than silently disabling retirement here.
+
+    Duck-typed rather than isinstance: an h2 connection is one carrying both the
+    reuse gate and the h2 state machine. HTTP/1.1 connections and not-yet-
+    connected lazy wrappers simply do not match.
+    """
+    transport = getattr(client, '_transport', None)
+    pool = getattr(transport, '_pool', None) if transport is not None else None
+    connections = []
+    for wrapper in list(getattr(pool, '_connections', None) or []):
+        inner = getattr(wrapper, '_connection', None)
+        if inner is not None and hasattr(inner, '_used_all_stream_ids') and hasattr(inner, '_h2_state'):
+            connections.append(inner)
+    return connections
+
+
+def _h2_stream_id_watermark(client):
+    """Highest outbound stream id across pooled h2 connections, else None.
+
+    The signal that was missing on 2026-10-17: failures began at stream 683 on a
+    connection nobody was watching. Exposed as a gauge so «this connection is
+    approaching the server's ceiling» is visible before it starts refusing.
+    """
+    try:
+        values = [getattr(conn._h2_state, 'highest_outbound_stream_id', None)
+                  for conn in _h2_pooled_connections(client)]
+        values = [value for value in values if isinstance(value, int)]
+        return max(values) if values else None
+    except Exception:  # noqa: BLE001 - introspection is diagnostic, never load-bearing
+        return None
+
+
+def _retire_h2_connections(client, *, reason, min_stream_id=None):
+    """Stop assigning NEW streams to pooled h2 connections; in-flight ones drain.
+
+    Deliberately graceful. Setting httpcore's reuse gate makes `is_available()`
+    false, which only removes the connection from request assignment — httpcore
+    closes a connection when it is closed, expired, or a surplus idle one, never
+    merely because it is unavailable. So a live response finishes on the retired
+    connection while every new request opens a fresh one. That is precisely the
+    GOAWAY the server never sent; rebuilding the client would instead abort
+    those live responses.
+
+    `min_stream_id` retires only connections at or past that outbound stream id,
+    for proactive rotation before the server's own undocumented ceiling.
+    """
+    result = {'retired': 0, 'stream_id_watermark': None, 'reason': reason, 'error': None}
+    try:
+        connections = _h2_pooled_connections(client)
+    except Exception as exc:  # noqa: BLE001
+        result['error'] = type(exc).__name__
+        return result
+    watermarks = []
+    for conn in connections:
+        try:
+            watermark = getattr(conn._h2_state, 'highest_outbound_stream_id', None)
+            if isinstance(watermark, int):
+                watermarks.append(watermark)
+            if conn._used_all_stream_ids:
+                continue
+            if min_stream_id is not None and not (isinstance(watermark, int) and watermark >= min_stream_id):
+                continue
+            conn._used_all_stream_ids = True
+            result['retired'] += 1
+            # Nothing is streaming on an idle connection, so there is no reason
+            # to keep it until keepalive expiry only to never use it again.
+            if conn.is_idle():
+                conn._expire_at = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            result['error'] = type(exc).__name__
+    if watermarks:
+        result['stream_id_watermark'] = max(watermarks)
+    return result
+
+
 def _graceful_shutdown_failure(exc):
     """RFC 7540 §6.8: GOAWAY with NO_ERROR is an orderly shutdown, not a fault.
 
@@ -2517,6 +3201,40 @@ def _graceful_shutdown_failure(exc):
     details = transport_details(exc)
     return (details['protocol_error_kind'] == 'http2_goaway'
             and details.get('http2_error_code') == 0)
+
+
+def _upstream_headers_seen():
+    """Did upstream answer with response headers on this request's last attempt?
+
+    The one fact that separates «we learned nothing» from «upstream accepted the
+    stream» when a trial ends without a result. Returns None outside a measured
+    request rather than guessing False.
+    """
+    timeline = CURRENT_TIMING.get()
+    attempt = getattr(timeline, 'active_attempt', None) if timeline is not None else None
+    return attempt.header_seconds is not None if attempt is not None else None
+
+
+def _may_replay_transport(exc, attempt, max_retries):
+    """Replay-safe **and** still worth starting.
+
+    Safety and budget are separate questions and stay separate functions:
+    `_replay_safe_transport_failure` also decides the terminal status code,
+    where time left is irrelevant. But a retry that cannot finish inside the
+    request's remaining deadline is pure cost — tail latency, upstream load and
+    replay exposure for a result nobody will receive. The 2026-10-16 GHCP event
+    spent 367 seconds on three attempts of one small request before answering
+    503.
+    """
+    if not (_replay_safe_transport_failure(exc) and attempt < max_retries - 1):
+        return False
+    if retry_within_budget():
+        return True
+    log_event({'kind': 'lb_retry_decision', 'reason': 'attempt_budget_exhausted',
+               'retry_allowed': False, 'execution_certainty': 'known_not_executed',
+               'remaining_loop_attempts': max(0, max_retries - attempt - 1),
+               'remaining_seconds': remaining_seconds()})
+    return False
 
 
 def _copilot_failure_scope(*, exception=None, reason=None):
@@ -2634,6 +3352,69 @@ class RequestAttempt:
     route_circuit: object = field(default=None, repr=False)
     route_generation: int = 0
     route_probe: bool = False
+    payload_fingerprint: Optional[str] = None
+
+
+_PAYLOAD_FINGERPRINT_KEY = secrets.token_bytes(16)
+
+
+def payload_fingerprint(payload):
+    """Process-keyed 12-hex digest of a request body; never comparable across
+    restarts or reversible to content. None when there is no body to compare."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        raw = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+                         default=str).encode('utf-8', 'surrogatepass')
+    except (TypeError, ValueError):
+        return None
+    return hashlib.blake2b(raw, digest_size=6, key=_PAYLOAD_FINGERPRINT_KEY).hexdigest()
+
+
+@dataclass(eq=False)
+class CircuitRecovery:
+    """Per-circuit recovery evidence: who tried, when, and how it ended.
+
+    Recovery depends on a suitable business request arriving, so «how long has
+    the cooldown been over with nobody trying» is a real operational number. The
+    2026-10-16 GHCP review had to reconstruct a nine-minute gap from logs
+    because nothing reported it.
+
+    `contributing` holds the business request ids behind the current error
+    streak. Five failed *attempts* can come from two *requests* — one
+    replay-safe failure is retried up to three times — and conflating them makes
+    a threshold of five read as five independent health signals.
+    """
+    last_trial_at: Optional[float] = None
+    last_trial_outcome: Optional[str] = None
+    trial_started_at: Optional[float] = None
+    contributing: set = field(default_factory=set)
+    contributing_attempts: int = 0
+    # Payload fingerprints already counted in the current streak. A client that
+    # resends one deterministic-failure conversation (2026-10-22: five identical
+    # 4,428,689-byte bodies) is one health signal, not five.
+    failed_payloads: set = field(default_factory=set)
+
+    def note_failure(self, request_id):
+        self.contributing_attempts += 1
+        # A missing id (routes outside the telemetry middleware) must not merge
+        # distinct requests into one bucket, so fall back to a unique object.
+        self.contributing.add(request_id if request_id else object())
+
+    def reset_streak(self):
+        self.contributing.clear()
+        self.contributing_attempts = 0
+        self.failed_payloads.clear()
+
+    def is_repeat_payload(self, fingerprint):
+        """True when this payload already counted in the current streak."""
+        if fingerprint is None:
+            return False
+        if fingerprint in self.failed_payloads:
+            return True
+        if len(self.failed_payloads) < 64:
+            self.failed_payloads.add(fingerprint)
+        return False
 
 
 @dataclass(eq=False)
@@ -2651,6 +3432,53 @@ class ModelAPICircuit:
     @property
     def name(self):
         return self.owner.name
+
+
+def endpoint_permits_model(endpoint, model) -> bool:
+    """Whether this endpoint may serve `model` — the one predicate for候选判断.
+
+    `CopilotEndpoint.supports()` is the single choke point for every candidate
+    decision: account enablement, `allowed_models`, the per-model account
+    selection and the discovered capability all live behind it. Asking only the
+    config-declared `models` list skipped all four for the Anthropic Messages
+    pool, because Copilot accounts declare `models: []` (= all) and the
+    predicate was therefore vacuously true. Observed in production on
+    2026-10-19: a forced `copilot` messages request landed on an account the
+    operator had left inert, while `/admin/model-routing/{model}` reported that
+    account as excluded — the diagnostic and the runtime disagreeing, which is
+    worse than having no diagnostic.
+
+    `supports()` is called **without** `api_type`: Copilot's `api_types` can
+    only name `responses`/`chat`, so passing one here would exclude every
+    account from a surface it does serve. That matches what
+    `_messages_path_views` already asks.
+
+    Endpoints without `supports()` (Databricks and Foundry `WorkspaceEndpoint`)
+    keep the existing `models`-list behaviour unchanged.
+    """
+    if model is None:
+        return True
+    if hasattr(endpoint, 'supports'):
+        return endpoint.supports(model)
+    if model in (getattr(endpoint, 'unity_gateway_models', None) or ()):
+        return True
+    if getattr(endpoint, 'provider', None) == 'databricks' and model in UNITY_GATEWAY_ONLY_MODELS:
+        return False
+    models = getattr(endpoint, 'models', []) or []
+    return not models or model in models
+
+
+# `serving-endpoints` 对这些模型回 403「available only via Unity Gateway」（2026-12-28 九个
+# 工作区实测）。没声明 `unity_gateway_models` 的端点因此不是候选 —— 否则通配端点会把
+# 请求发给一条必然 403/404 的路径，而那种 4xx 不触发跨 provider 转移。
+UNITY_GATEWAY_ONLY_MODELS = frozenset({'databricks-claude-opus-5-6', 'databricks-claude-sonnet-5-6'})
+
+
+def _unity_gateway_model(endpoint, model) -> Optional[str]:
+    """该端点经 Unity Gateway 服务此模型时返回上游模型名（`system.ai.claude-*`），否则 None。"""
+    if model in (getattr(endpoint, 'unity_gateway_models', None) or ()):
+        return 'system.ai.' + model.removeprefix('databricks-')
+    return None
 
 
 class LoadBalancer:
@@ -2671,6 +3499,10 @@ class LoadBalancer:
         # id(state) -> circuit_generation that saw a qualifying small request.
         # Keyed on generation so a new cooldown never inherits stale evidence.
         self._small_input_evidence = {}
+        # id(state) -> CircuitRecovery. Same id()-keyed lifecycle as the evidence
+        # above rather than new dataclass fields: CopilotEndpoint is built with
+        # positional arguments in places, so inserting fields there is a trap.
+        self._recovery = {}
 
     def _route_circuit(self, ep, model, api_type, *, create=False):
         if (not LB_SETTINGS.copilot_scoped_circuits or not isinstance(ep, CopilotEndpoint) or api_type not in ep.api_types
@@ -2686,6 +3518,7 @@ class LoadBalancer:
                     return None  # Bounded cache full: retain shared protection.
                 # Drop the evidence with the state so a reused id() cannot revive it.
                 self._small_input_evidence.pop(id(self._route_circuits[discard]), None)
+                self._recovery.pop(id(self._route_circuits[discard]), None)
                 del self._route_circuits[discard]
             state = self._route_circuits[key] = ModelAPICircuit(ep, model, api_type)
         return state
@@ -2694,6 +3527,12 @@ class LoadBalancer:
         if not ep.circuit_open:
             return "CLOSED"
         return "HALF_OPEN" if time.monotonic() >= ep.circuit_retry_at else "OPEN"
+
+    def recovery(self, state) -> "CircuitRecovery":
+        record = self._recovery.get(id(state))
+        if record is None:
+            record = self._recovery[id(state)] = CircuitRecovery()
+        return record
 
     def _is_small_input(self, payload):
         # Unknown image/opaque/prior-state size is never small: an incomplete
@@ -2775,7 +3614,7 @@ class LoadBalancer:
                                                "message": "Recovery briefly prefers small complete-input requests; retry after the preference window."
                                                if deferred else "Configured upstream temporarily unavailable; retry after cooldown."}})
 
-    def _circuit_event(self, ep, previous, reason):
+    def _circuit_event(self, ep, previous, reason, extra=None):
         provider = 'copilot' if isinstance(ep, (CopilotEndpoint, ModelAPICircuit)) else 'azure_openai' if isinstance(ep, AzureOpenAIEndpoint) else 'databricks'
         fields = {'kind': 'lb_circuit_transition', 'provider': provider, 'endpoint_alias': ep.name,
                   'circuit_scope': 'model_api' if isinstance(ep, ModelAPICircuit) else 'endpoint',
@@ -2786,15 +3625,25 @@ class LoadBalancer:
             fields.update(forwarded_model=ep.model, api_type=ep.api_type)
         if reason in ('trial_admitted', 'administrative_reset'):
             fields['upstream_attempt_id'] = None
+        if reason == 'failure_threshold':
+            # Attempts and requests are different numbers: one replay-safe
+            # failure is retried up to three times, so a threshold of five can
+            # be filled by two business requests. Reported rather than silently
+            # recounted — see docs/RESILIENCE.md for why the counting stands.
+            record = self.recovery(ep)
+            fields.update(contributing_attempts=record.contributing_attempts,
+                          contributing_requests=len(record.contributing))
+        if extra:
+            fields.update(extra)
         log_event(fields)
 
-    def _open(self, ep, *, reason='failure_threshold'):
+    def _open(self, ep, *, reason='failure_threshold', extra=None):
         previous = self.circuit_state(ep)
         ep.circuit_open = True
         ep.circuit_generation += 1
         ep.circuit_retry_at = time.monotonic() + self.circuit_breaker_timeout
         ep.half_open_in_flight = False
-        self._circuit_event(ep, previous, reason)
+        self._circuit_event(ep, previous, reason, extra)
         logger.warning("Circuit breaker opened for %s", ep.name)
 
     def reset_circuit(self, ep):
@@ -2843,7 +3692,7 @@ class LoadBalancer:
 
     def select_endpoint(self, *, model=None, tried=None) -> Optional[WorkspaceEndpoint]:
         compatible = [ep for ep in self.get_available_endpoints()
-                      if model is None or not getattr(ep, 'models', []) or model in ep.models]
+                      if endpoint_permits_model(ep, model)]
         available = self._prefer_untried(self._prefer_html_fresh(compatible), tried)
         if not available:
             logger.error("No available endpoints!")
@@ -2883,11 +3732,13 @@ class LoadBalancer:
             weights = [ep.weight for ep in available]
             return random.choices(available, weights=weights, k=1)[0]
 
-    def select_endpoint_for_model(self, model: str, *, tried=None):
+    def select_endpoint_for_model(self, model: str, *, tried=None, api_type=None):
         """从可用端点中筛选支持指定模型的端点，再按策略选择。
-        P1.3: HTML 软熔断优先跳过；全冷却时降级到"最小活跃"（同 CopilotProxy._select_endpoint 语义）。"""
+        P1.3: HTML 软熔断优先跳过；全冷却时降级到"最小活跃"（同 CopilotProxy._select_endpoint 语义）。
+        `api_type='decision'` 换用判定类部署表；其他调用方看不到那张表。"""
         available = self.get_available_endpoints()
-        matched = self._prefer_untried(self._prefer_html_fresh([ep for ep in available if model in ep.deployments]), tried)
+        matched = self._prefer_untried(self._prefer_html_fresh(
+            [ep for ep in available if model in _azure_models_for(ep, api_type)]), tried)
         if not matched:
             return None
 
@@ -2925,8 +3776,11 @@ class LoadBalancer:
         probe = endpoint.circuit_open
         if probe:
             endpoint.half_open_in_flight = True
-            self._circuit_event(endpoint, 'OPEN', 'trial_admitted')
-        lease = RequestAttempt(endpoint, endpoint.circuit_generation, probe)
+            self._note_trial_started(endpoint)
+            self._circuit_event(endpoint, 'OPEN', 'trial_admitted',
+                                self._admission_evidence(endpoint, payload))
+        lease = RequestAttempt(endpoint, endpoint.circuit_generation, probe,
+                               payload_fingerprint=payload_fingerprint(payload))
         if route is not None:
             lease.route_circuit = route
             lease.route_generation = route.circuit_generation
@@ -2934,7 +3788,9 @@ class LoadBalancer:
             route.active_requests += 1
             if lease.route_probe:
                 route.half_open_in_flight = True
-                self._circuit_event(route, 'OPEN', 'trial_admitted')
+                self._note_trial_started(route)
+                self._circuit_event(route, 'OPEN', 'trial_admitted',
+                                    self._admission_evidence(route, payload))
         self._attempts.setdefault(id(endpoint), {})[id(lease)] = lease
         endpoint.active_requests += 1
         endpoint.total_requests += 1
@@ -2942,7 +3798,8 @@ class LoadBalancer:
         return lease
 
     async def on_request_end(self, endpoint: WorkspaceEndpoint, success: bool,
-                             is_client_error: bool = False, *, lease=None, cancelled=False, failure_scope='endpoint'):
+                             is_client_error: bool = False, *, lease=None, cancelled=False, failure_scope='endpoint',
+                             payload_scoped=False):
         lease = lease if lease is not None else self.current_attempt(endpoint)
         if lease.endpoint is not endpoint:
             raise RuntimeError("Request attempt endpoint mismatch")
@@ -2962,44 +3819,114 @@ class LoadBalancer:
             endpoint.last_error_time = time.time()
         else:
             endpoint.neutral_requests += 1
+        request_id = telemetry_request_id()
         route = lease.route_circuit
         if route is not None:
             route.active_requests = max(0, route.active_requests - 1)
             self._settle_circuit(route, lease.route_generation, lease.route_probe, success,
-                                 failed and failure_scope == 'model_api')
+                                 failed and failure_scope == 'model_api',
+                                 cancelled=cancelled, request_id=request_id,
+                                 fingerprint=lease.payload_fingerprint if payload_scoped else None)
         self._settle_circuit(endpoint, lease.generation, lease.probe, success,
-                             failed and (failure_scope != 'model_api' or route is None))
+                             failed and (failure_scope != 'model_api' or route is None),
+                             cancelled=cancelled, request_id=request_id,
+                             fingerprint=lease.payload_fingerprint if payload_scoped else None)
 
-    def _settle_circuit(self, endpoint, generation, probe, success, failed):
+    def _settle_circuit(self, endpoint, generation, probe, success, failed,
+                        *, cancelled=False, request_id=None, fingerprint=None):
         # Old in-flight results still count in telemetry, never override a newer trip/trial.
         if generation != endpoint.circuit_generation:
             return
+        record = self.recovery(endpoint)
         if probe:
             endpoint.half_open_in_flight = False
+            record.trial_started_at = None
+            record.last_trial_at = time.monotonic()
+            record.last_trial_outcome = ('succeeded' if success
+                                         else 'failed' if failed else 'inconclusive')
             if success:
                 endpoint.circuit_open = False
                 endpoint.consecutive_errors = 0
                 endpoint.circuit_generation += 1
+                record.reset_streak()
                 self._circuit_event(endpoint, 'HALF_OPEN', 'trial_succeeded')
                 logger.info("Circuit breaker recovered for %s", endpoint.name)
             else:
                 # A cancelled/client-rejected trial is inconclusive, not recovery.
                 # Delay the next real trial to prevent repeated cancellation storms.
                 if failed:
+                    record.note_failure(request_id)
                     endpoint.consecutive_errors += 1
-                self._open(endpoint, reason='trial_failed' if failed else 'trial_inconclusive')
+                # Which kind, and whether upstream ever answered, is the
+                # discriminator for deciding later whether this full cooldown is
+                # the right price: a cancellation before any response header
+                # says nothing about upstream, while one after headers at least
+                # proves it accepted the stream. Recorded, not acted on yet.
+                extra = None if failed else {
+                    'inconclusive_kind': 'cancelled' if cancelled else 'neutral',
+                    'upstream_headers_received': _upstream_headers_seen()}
+                self._open(endpoint, reason='trial_failed' if failed else 'trial_inconclusive',
+                           extra=extra)
         elif success:
             endpoint.consecutive_errors = 0
+            record.reset_streak()
         elif failed:
+            if record.is_repeat_payload(fingerprint):
+                # Telemetry (total_errors) already counted it; health does not.
+                log_event({'kind': 'lb_repeat_payload_failure', 'endpoint_alias': endpoint.name,
+                           'payload_fingerprint': fingerprint, 'repeat_payload_failure': True,
+                           'consecutive_errors': endpoint.consecutive_errors})
+                return
+            record.note_failure(request_id)
             endpoint.consecutive_errors += 1
             if endpoint.consecutive_errors >= self.circuit_breaker_threshold:
                 self._open(endpoint)
+
+    def _note_trial_started(self, state):
+        record = self.recovery(state)
+        record.trial_started_at = record.last_trial_at = time.monotonic()
+
+    def _admission_evidence(self, state, payload):
+        """Why this trial was admitted, as fields rather than as an inference.
+
+        The small-request preference already existed; nothing reported whether
+        it had evidence to act on, so «did it work» was unanswerable from logs.
+        """
+        estimate = estimate_payload(payload) if payload is not None else None
+        return {'small_input_evidence': self._has_small_input_evidence(state),
+                'preference_window_remaining': self._trial_preference_wait(state, payload),
+                'admitted_payload_small': (self._is_small_input(payload)
+                                           if payload is not None else None),
+                'admitted_estimate_complete': (bool(estimate['estimate_complete'])
+                                               if estimate else None)}
+
+    def recovery_stats(self, ep):
+        """How long recovery has been waiting, and what the last trial did.
+
+        Recovery needs a suitable business request to arrive, so «the cooldown
+        ended N seconds ago and nobody has tried» is a real operational number.
+        The 2026-10-16 GHCP review had to reconstruct a nine-minute gap from
+        logs because nothing exposed it.
+        """
+        now = time.monotonic()
+        record = self.recovery(ep)
+        overdue = (ep.circuit_open and not ep.half_open_in_flight
+                   and now >= ep.circuit_retry_at)
+        return {"cooldown_elapsed_seconds": round(now - ep.circuit_retry_at, 3) if overdue else 0,
+                "seconds_since_last_trial": (round(now - record.last_trial_at, 3)
+                                             if record.last_trial_at is not None else None),
+                "last_trial_outcome": record.last_trial_outcome,
+                "last_trial_age_seconds": (round(now - record.last_trial_at, 3)
+                                           if record.last_trial_outcome else None),
+                "trial_in_flight_age_seconds": (round(now - record.trial_started_at, 3)
+                                                if record.trial_started_at is not None else None)}
 
     def resilience_stats(self, ep):
         return {"circuit_state": self.circuit_state(ep),
                 "consecutive_errors": ep.consecutive_errors,
                 "half_open_in_flight": ep.half_open_in_flight,
                 "retry_after_seconds": self.retry_after([ep]) if ep.circuit_open else 0,
+                **self.recovery_stats(ep),
                 "cancelled_requests": ep.cancelled_requests,
                 "neutral_requests": ep.neutral_requests,
                 "completed_requests": ep.completed_requests,
@@ -3033,6 +3960,15 @@ class LoadBalancer:
             }
             if hasattr(ep, "deployments"):
                 stat["deployments"] = ep.deployments
+                if getattr(ep, "decision_deployments", None):
+                    stat["decision_deployments"] = dict(ep.decision_deployments)
+            elif getattr(ep, "provider", None) == "azure_anthropic" and ep.models:
+                # Foundry declares its models as `deployments` in config and has
+                # no Models API to ask, so this list is the only statement of
+                # what it serves — and it is the spelling most easily got wrong
+                # (dashes, not dots). Reported under the same key the Azure
+                # OpenAI face uses, so one column renders both.
+                stat["deployments"] = list(ep.models)
             endpoints_stats.append(stat)
         return {"endpoints": endpoints_stats}
 
@@ -3040,9 +3976,22 @@ class LoadBalancer:
 # ==================== Claude Proxy (使用原生 Anthropic 端点) ====================
 
 class ClaudeProxy:
-    def __init__(self, load_balancer: LoadBalancer, api_key: str):
+    """An Anthropic Messages upstream pool.
+
+    Serves `/v1/messages` against endpoints that speak the Anthropic Messages
+    protocol at `{api_base}/anthropic/v1/messages`. Databricks and Microsoft
+    Foundry both do (verified 2026-10-17), so one class serves both — they
+    differ only in the auth header and in whether the Databricks-specific
+    payload normalisation applies.
+    """
+
+    def __init__(self, load_balancer: LoadBalancer, api_key: str, provider: str = "databricks"):
         self.load_balancer = load_balancer
         self.api_key = api_key
+        # Which provider this pool represents. Drives the payload normalisation
+        # and the pricing口径; never inferred from the model name, because the
+        # same canonical model exists on several providers at different prices.
+        self.provider = provider
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=30.0),
             limits=httpx.Limits(
@@ -3100,9 +4049,14 @@ class ClaudeProxy:
         tm["cache_read_tokens"] += cache_read_tokens
         tm["requests"] += 1
         if usage_store and (usage_fields is None or usage_fields):
+            # 三个 Anthropic Messages 池**都是** ClaudeProxy（CopilotMessagesProxy
+            # 直接继承它），所以硬编码 'databricks' 会把 Foundry 与 GHCP-messages
+            # 的每一条用量都记成 Databricks —— 计价口径从源头就错，日聚合加列也
+            # 救不回来。getattr 兜住 object.__new__ 构造的测试替身。
             usage_store.record(model, input_tokens, output_tokens,
                                cache_creation_tokens, cache_read_tokens,
-                               provider='databricks', tenant=_CURRENT_TENANT.get(), request_id=telemetry_request_id(),
+                               provider=getattr(self, "provider", "databricks"),
+                               tenant=_CURRENT_TENANT.get(), request_id=telemetry_request_id(),
                                generation_outcome=generation_outcome,usage_fields=usage_fields,
                                is_error=generation_outcome != "completed")
 
@@ -3114,14 +4068,33 @@ class ClaudeProxy:
         # (which can happen when auth.api_key is unset and only auth.api_keys is used).
         return bool(key) and key == self.api_key
 
-    async def proxy_request(self, body: dict, stream: bool = False, request_id: Optional[str] = None):
-        """代理请求到 Databricks 原生 Anthropic 端点。P1.4: request_id 沿路传到
-        _stream_request/_normal_request，让 SSE error 与结构化日志能关联 X-Request-Id。"""
+    def _normalize_for_databricks(self, body: dict) -> None:
+        """移除这些 Anthropic Messages 上游不接受的字段，原地修改 body。
+
+        这套规整是对着 Databricks 写的（它只接受顶层 system、不认
+        `context_management` / `tool_reference`、tools 里不认 `defer_loading`）。
+
+        **我原先假设 Foundry 作为 Anthropic 原生面不需要这些，实测推翻了：**
+        2026-10-17 用真凭据直连，带 `context_management` 的请求被 Foundry 回
+        `400 invalid_request_error: context_management: Extra inputs are not
+        permitted`。所以 Foundry 至少共享其中一项拒绝，不是 Databricks 的超集。
+
+        由此采取保守做法：两个 provider 都施加同一套规整（`_NORMALISING_MESSAGES_PROVIDERS`）。
+        规整只做删减、不增不改，对不拒绝该字段的上游最多是少发一个字段；而漏删会
+        换来一个 400。要按 provider 放宽某一项，先对那个上游实测该字段被接受。
+
+        规整仍然**按 provider 施加在各自的 body 副本上**，不是在入口统一做掉 ——
+        这样将来逐项放宽时不必重构，且一个 provider 的删减不会影响另一个的判断。
+        """
 
         # 转换模型名称
-        if "model" in body:
-            original_model = body["model"]
-            body["model"] = get_databricks_model(original_model)
+        # 模型名转换**只对 Databricks**：它用 `databricks-claude-*` 的命名，而
+        # Foundry 用短横、GHCP 用点号，跨 provider 的改写已由编排器经
+        # claude_model_identity 完成。对 copilot/Foundry 再套一次 Databricks 转换，
+        # 会把一个它们认识的 id 变成它们不认识的，表现为 404 unsupported_model ——
+        # 实测踩到过。
+        if getattr(self, "provider", "databricks") == "databricks" and "model" in body:
+            body["model"] = get_databricks_model(body["model"])
         
         # 移除 Databricks 不支持的顶层字段（如新版 Claude Code 发送的 context_management 等）
         note_parameter_drops(databricks_parameter_drops(body,adaptive_supported=supports_adaptive_thinking(body.get('model',''))))
@@ -3229,6 +4202,42 @@ class ClaudeProxy:
                     body["thinking"]["budget_tokens"] = budget
                     logger.info(f"Added missing budget_tokens: {budget}")
         
+
+    async def _upstream_target(self, endpoint, model=None) -> tuple:
+        """这次尝试要打的 URL 与请求头。
+
+        三个 Anthropic Messages provider 的差异都收在这一个钩子里：
+        Databricks 与 Foundry 都是 `{api_base}/anthropic/v1/messages` 加一个静态
+        凭据；GitHub Copilot 是 `{session_base_url}/v1/messages`，凭据是需要异步
+        交换、会过期的会话 token，另外还要带 editor 头部（缺了 GitHub 会以
+        「Please only use approved clients」回 403）。所以这个钩子是 async。
+        """
+        headers = _messages_auth_headers(endpoint)
+        if getattr(endpoint, 'auth', 'token') == 'aad':
+            # PAT 会过期且九个工作区会同时失效（2026-12-22 实测）；Entra token 由
+            # DefaultAzureCredential 缓存与续期。get_token 同步，放线程里。
+            token = await asyncio.to_thread(_azure_credential().get_token, DATABRICKS_ENTRA_SCOPE)
+            headers["Authorization"] = f"Bearer {token.token}"
+        if _unity_gateway_model(endpoint, model):
+            root = endpoint.api_base.rstrip('/').removesuffix('/serving-endpoints')
+            return f"{root}/ai-gateway/anthropic/v1/messages", headers
+        return f"{endpoint.api_base}/anthropic/v1/messages", headers
+
+    @staticmethod
+    def _upstream_body(endpoint, body: dict) -> dict:
+        """发给这个端点的 body。只有 Unity Gateway 需要另一种模型名；`body` 本身不改，
+        因为重试可能换到另一个端点，且用量与计价按 `databricks-claude-*` 记。"""
+        native = _unity_gateway_model(endpoint, body.get('model'))
+        return {**body, 'model': native} if native else body
+
+    async def proxy_request(self, body: dict, stream: bool = False, request_id: Optional[str] = None):
+        """代理请求到 Databricks 原生 Anthropic 端点。P1.4: request_id 沿路传到
+        _stream_request/_normal_request，让 SSE error 与结构化日志能关联 X-Request-Id。"""
+        # Harnesses build this proxy via object.__new__ and set attributes by
+        # hand, so a new field must degrade rather than crash there.
+        if getattr(self, "provider", "databricks") in _NORMALISING_MESSAGES_PROVIDERS:
+            self._normalize_for_databricks(body)
+
         max_retries = 3
         last_error = None
         model = body.get("model", "unknown")
@@ -3238,25 +4247,33 @@ class ClaudeProxy:
         for attempt in range(max_retries):
             endpoint = self.load_balancer.select_endpoint(model=model, tried=tried)
             if not endpoint:
-                if self.load_balancer.endpoints and not any(not ep.models or model in ep.models for ep in self.load_balancer.endpoints):
+                if self.load_balancer.endpoints and not any(
+                        endpoint_permits_model(ep, model) for ep in self.load_balancer.endpoints):
+                    # 404 unsupported_model（而不是 unavailable）是**有意**的：它在
+                    # `_messages_failover_allowed` 的白名单里，所以「这个 provider 的账户
+                    # 一个都不合格」会交给下一条路径，而不是变成客户端看到的终局错误。
                     raise HTTPException(status_code=404, detail={'error': {'code': 'unsupported_model',
-                        'message': 'No configured Databricks endpoint permits this model'}})
+                        'message': f'No configured {getattr(self, "provider", "databricks")} '
+                                   'endpoint permits this model'}})
                 raise self.load_balancer.unavailable()
             tried.add(endpoint.name)
 
-            observe_route_budget('databricks', 'messages', model, body, endpoint.name)
+            observe_route_budget(getattr(self, 'provider', 'databricks'), 'messages', model, body, endpoint.name)
             attempt_lease = await self.load_balancer.on_request_start(endpoint)
 
-            # 使用原生 Anthropic 端点
-            url = f"{endpoint.api_base}/anthropic/v1/messages"
+            try:
+                url, headers = await self._upstream_target(endpoint, model)
+            except BaseException as e:
+                # 取凭据失败时请求没有发出，但准入租约已经拿了；不归还会让
+                # active_requests 永久虚高，发布排空等不到 0。
+                await _finish_cleanup(self.load_balancer.on_request_end(
+                    endpoint, success=False, lease=attempt_lease,
+                    cancelled=isinstance(e, asyncio.CancelledError)))
+                raise
 
             logger.info(f"[{body.get('model')}] -> {endpoint.name} (attempt {attempt + 1})")
 
             try:
-                headers = {
-                    "Authorization": f"Bearer {endpoint.token}",
-                    "Content-Type": "application/json",
-                }
 
                 if stream:
                     return await self._stream_request(endpoint, url, body, headers, model=model, start_time=start_time, attempt_lease=attempt_lease, request_id=request_id)
@@ -3312,7 +4329,7 @@ class ClaudeProxy:
                 logger.error(f"{endpoint.name} failed: {e}")
                 await self.load_balancer.on_request_end(endpoint, success=False, lease=attempt_lease,
                                                         is_client_error=isinstance(e, httpx.PoolTimeout) or _graceful_shutdown_failure(e))
-                if _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                if _may_replay_transport(e, attempt, max_retries):
                     await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                     continue
                 break
@@ -3342,7 +4359,11 @@ class ClaudeProxy:
     async def _normal_request(self, endpoint, url, body, headers, model: str = "unknown", start_time: float = 0,
                                 request_id: Optional[str] = None) -> JSONResponse:
         """非流式请求 - 直接透传"""
-        response = await inference_call(self.client.post(url, json=body, headers=headers), 'databricks', 'messages', model=model, endpoint=endpoint.name)
+        # getattr 与同一函数里的 observe_route_budget 一致：真正的 __init__ 一定设了
+        # provider，但测试里有用 object.__new__ 手搭的 proxy，硬取会变成 AttributeError。
+        response = await inference_call(self.client.post(url, json=self._upstream_body(endpoint, body), headers=headers),
+                                        getattr(self, 'provider', 'databricks'), 'messages',
+                                        model=model, endpoint=endpoint.name)
         response.raise_for_status()
 
         return _buffered_result(self,endpoint,response,model,'messages',start_time,effort_response_headers(body))
@@ -3396,9 +4417,11 @@ class ClaudeProxy:
                 pump_task = None
 
                 try:
-                    req = proxy_self.client.build_request("POST", current_url, json=body, headers=current_headers)
+                    req = proxy_self.client.build_request("POST", current_url, json=proxy_self._upstream_body(current_endpoint, body), headers=current_headers)
                     async with aclosing(_await_with_heartbeat(
-                        inference_call(proxy_self.client.send(req, stream=True), 'databricks', 'messages', model=model, endpoint=current_endpoint.name, stream=True), HEARTBEAT
+                        inference_call(proxy_self.client.send(req, stream=True),
+                                       getattr(proxy_self, 'provider', 'databricks'),
+                                       'messages', model=model, endpoint=current_endpoint.name, stream=True), HEARTBEAT
                     )) as pending_headers:
                         async for kind, payload in pending_headers:
                             if kind == "heartbeat":
@@ -3412,13 +4435,8 @@ class ClaudeProxy:
                         is_client_error = 400 <= response.status_code < 500 and response.status_code not in (401, 403, 429)
 
                         upstream_ct = response.headers.get("content-type", "")
-                        try:
-                            error_json = json.loads(error_body)
-                            error_msg = error_json.get('message', 'Request failed')
-                            logger.error("Upstream stream request rejected (%s)", response.status_code)
-                        except Exception:
-                            error_msg = error_body.decode('utf-8') if isinstance(error_body, bytes) else str(error_body)
-                            logger.error("Upstream stream request rejected (%s)", response.status_code)
+                        # 只记状态码：上游错误正文不进日志（见 safe_diagnostics 的边界）。
+                        logger.error("Upstream stream request rejected (%s)", response.status_code)
 
                         # P1.3: 用 _build_upstream_error_detail 复用 HTML 识别通道，然后
                         # 只把 upstream_html_error 触发软熔断（不改 event: error 帧的 shape）
@@ -3441,11 +4459,7 @@ class ClaudeProxy:
                             new_endpoint = proxy_self.load_balancer.select_endpoint(model=model, tried=tried)
                             if new_endpoint:
                                 current_endpoint = new_endpoint
-                                current_url = f"{current_endpoint.api_base}/anthropic/v1/messages"
-                                current_headers = {
-                                    "Authorization": f"Bearer {current_endpoint.token}",
-                                    "Content-Type": "application/json",
-                                }
+                                current_url, current_headers = await self._upstream_target(current_endpoint, model)
                                 rejection = await start_current_request(current_endpoint)
                                 if rejection is not None:
                                     yield rejection
@@ -3508,16 +4522,12 @@ class ClaudeProxy:
                     logger.error(f"Stream network error on {current_endpoint.name}: {error_detail}")
                     await end_current_request(success=False, is_client_error=False)
 
-                    if response is None and not sent_any_content and _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                    if response is None and not sent_any_content and _may_replay_transport(e, attempt, max_retries):
                         await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                         new_endpoint = proxy_self.load_balancer.select_endpoint(model=model, tried=tried)
                         if new_endpoint:
                             current_endpoint = new_endpoint
-                            current_url = f"{current_endpoint.api_base}/anthropic/v1/messages"
-                            current_headers = {
-                                "Authorization": f"Bearer {current_endpoint.token}",
-                                "Content-Type": "application/json",
-                            }
+                            current_url, current_headers = await self._upstream_target(current_endpoint, model)
                             rejection = await start_current_request(current_endpoint)
                             if rejection is not None:
                                 yield rejection
@@ -3531,7 +4541,6 @@ class ClaudeProxy:
                     return
 
                 except Exception as e:
-                    import traceback
                     note_exception(e)
                     error_detail = f"{type(e).__name__}: Upstream request could not complete; execution may have occurred."
                     logger.error("Stream failed (%s)", type(e).__name__)
@@ -3647,7 +4656,26 @@ class AzureOpenAIProxy:
         """代理 Azure OpenAI Chat Completions API"""
         return await self._proxy(body, stream=stream, api_type="chat")
 
-    async def _proxy(self, body: dict, stream: bool, api_type: str):
+    async def proxy_decision(self, body: dict):
+        """代理 Microsoft Decision（`/providers/microsoft/v1/systemone`），只有非流式。
+
+        与两个生成式入口共用同一条重试/熔断/结算路径，所以「执行状态不明不重放」
+        原样适用：判定请求虽然没有工具副作用，但每次执行都计费，不明状态下重放
+        等于替调用方多花一次钱。
+        """
+        return await self._proxy(body, stream=False, api_type="decision")
+
+    async def proxy_images(self, request: "ImageRequest", operation: str):
+        """代理 `/openai/v1/images/{generations,edits}`，只有非流式。
+
+        与判定面一样走同一条重试/熔断/结算路径（`_proxy`），区别只在请求体：
+        multipart 不能用 `json=` 发，所以以预编码的字节 + 内容头交给 `_proxy`。
+        """
+        return await self._proxy(request.fields, stream=False, api_type="images",
+                                 image_request=request, operation=operation)
+
+    async def _proxy(self, body: dict, stream: bool, api_type: str, *,
+                     image_request: Optional["ImageRequest"] = None, operation: Optional[str] = None):
         model = body.get("model", "unknown")
         max_retries = 3
         last_error = None
@@ -3658,15 +4686,21 @@ class AzureOpenAIProxy:
             body["stream_options"] = {"include_usage": True}
 
         for attempt in range(max_retries):
-            endpoint = self.load_balancer.select_endpoint_for_model(model, tried=tried)
+            endpoint = self.load_balancer.select_endpoint_for_model(
+                model, tried=tried, api_type=api_type if api_type in ("decision", "images") else None)
             if not endpoint:
-                if any(model in ep.deployments for ep in self.load_balancer.endpoints):
-                    raise self.load_balancer.unavailable([ep for ep in self.load_balancer.endpoints if model in ep.deployments])
+                declared = [ep for ep in self.load_balancer.endpoints
+                            if model in _azure_models_for(ep, api_type)]
+                if declared:
+                    raise self.load_balancer.unavailable(declared)
                 raise HTTPException(
                     status_code=404,
                     detail={"error": {"message": f"No endpoint available for model '{model}'"}},
                 )
 
+            # 编码放在取 lease 之前：lease 之后、try 之外的异常不会被结算。
+            content, content_headers = (image_request.encode(endpoint.image_deployments[model])
+                                        if image_request is not None else (None, {}))
             observe_route_budget('azure_openai', api_type, model, body, endpoint.name)
             attempt_lease = await self.load_balancer.on_request_start(endpoint)
             tried.add(endpoint.name)
@@ -3682,17 +4716,16 @@ class AzureOpenAIProxy:
                 )
                 attempt_ended = True
 
-            if api_type == "responses":
-                url = f"{endpoint.endpoint}/openai/v1/responses"
-                label = "Responses"
-            else:
-                url = (
-                    f"{endpoint.endpoint}/openai/deployments/{model}/chat/completions"
-                    "?api-version=2024-10-21"
-                )
-                label = "Chat"
-            headers = {"api-key": endpoint.api_key, "Content-Type": "application/json"}
+            url = azure_request_url(endpoint, api_type, operation)
+            label = {"responses": "Responses", "decision": "Decision", "images": "Images"}.get(api_type, "Chat")
+            headers = await azure_auth_headers(endpoint)
             logger.info(f"[Azure {label}][{model}] -> {endpoint.name} (attempt {attempt + 1})")
+            # 判定面的对外名与部署名可以不同（`MAI-Decision-1.1` -> `Decision-1.1`），
+            # 上游只认部署名；用量与日志仍记对外名，与调用方看到的一致。
+            upstream_body = ({**body, "model": endpoint.decision_deployments[model]}
+                             if api_type == "decision" else body)
+            if image_request is not None:
+                headers = {**headers, **content_headers}
 
             try:
                 if stream:
@@ -3701,7 +4734,8 @@ class AzureOpenAIProxy:
                         endpoint, url, body, headers, model, api_type, start_time, attempt_lease=attempt_lease
                     )
                 result = await self._normal_request(
-                    endpoint, url, body, headers, model, api_type, start_time
+                    endpoint, url, upstream_body, headers, model, api_type, start_time,
+                    content=content,
                 )
                 success,neutral = _buffered_settlement(result)
                 await end_attempt(success=success,is_client_error=neutral)
@@ -3748,7 +4782,7 @@ class AzureOpenAIProxy:
                 logger.error(f"{endpoint.name} failed: {e}")
                 await end_attempt(success=False,
                                   is_client_error=isinstance(e, httpx.PoolTimeout) or _graceful_shutdown_failure(e))
-                if _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                if _may_replay_transport(e, attempt, max_retries):
                     await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                     continue
                 break
@@ -3773,9 +4807,12 @@ class AzureOpenAIProxy:
                 "failure_type": type(last_error).__name__ if last_error else "unknown",
             }})
 
-    async def _normal_request(self, endpoint, url, body, headers, model: str, api_type: str, start_time: float) -> JSONResponse:
-        """非流式请求；request lease 由调用方 exactly-once 结算。"""
-        response = await inference_call(self.client.post(url, json=body, headers=headers), 'azure_openai', api_type, model=model, endpoint=endpoint.name)
+    async def _normal_request(self, endpoint, url, body, headers, model: str, api_type: str, start_time: float,
+                              content: Optional[bytes] = None) -> JSONResponse:
+        """非流式请求；request lease 由调用方 exactly-once 结算。`content` 是预编码请求体（images）。"""
+        send = (self.client.post(url, content=content, headers=headers) if content is not None
+                else self.client.post(url, json=body, headers=headers))
+        response = await inference_call(send, 'azure_openai', api_type, model=model, endpoint=endpoint.name)
         response.raise_for_status()
 
         return _buffered_result(self,endpoint,response,model,api_type,start_time)
@@ -3850,7 +4887,6 @@ class AzureOpenAIProxy:
                             content_type=upstream_ct, upstream_headers=response.headers,
                         )
                         is_client_error = is_client_error or _request_local_rejection(upstream_detail)
-                        log_snippet = error_text[:300].replace("\n", " ") if error_text else ""
                         is_html = upstream_detail.get("error", {}).get("code") == "upstream_html_error"
                         # P1.3: HTML 检测触发软熔断（Azure stream 侧）
                         if is_html:
@@ -3869,10 +4905,10 @@ class AzureOpenAIProxy:
                             if new_endpoint:
                                 current_endpoint = new_endpoint
                                 if api_type == "responses":
-                                    current_url = f"{current_endpoint.endpoint}/openai/v1/responses"
+                                    current_url = azure_request_url(current_endpoint, "responses")
                                 else:
-                                    current_url = f"{current_endpoint.endpoint}/openai/deployments/{model}/chat/completions?api-version=2024-10-21"
-                                current_headers = {"api-key": current_endpoint.api_key, "Content-Type": "application/json"}
+                                    current_url = azure_request_url(current_endpoint, "chat")
+                                current_headers = await azure_auth_headers(current_endpoint)
                                 rejection = await start_current_request(current_endpoint)
                                 if rejection is not None:
                                     yield rejection
@@ -3924,16 +4960,16 @@ class AzureOpenAIProxy:
                     await end_current_request(success=False)
 
                     # 已向客户端输出过 chunk 就不能再重放; 否则可以切端点重试
-                    if response is None and not sent_any_chunk and _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                    if response is None and not sent_any_chunk and _may_replay_transport(e, attempt, max_retries):
                         await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                         new_endpoint = proxy_self.load_balancer.select_endpoint_for_model(model, tried=tried)
                         if new_endpoint:
                             current_endpoint = new_endpoint
                             if api_type == "responses":
-                                current_url = f"{current_endpoint.endpoint}/openai/v1/responses"
+                                current_url = azure_request_url(current_endpoint, "responses")
                             else:
-                                current_url = f"{current_endpoint.endpoint}/openai/deployments/{model}/chat/completions?api-version=2024-10-21"
-                            current_headers = {"api-key": current_endpoint.api_key, "Content-Type": "application/json"}
+                                current_url = azure_request_url(current_endpoint, "chat")
+                            current_headers = await azure_auth_headers(current_endpoint)
                             rejection = await start_current_request(current_endpoint)
                             if rejection is not None:
                                 yield rejection
@@ -4250,6 +5286,73 @@ def _build_legacy_upstream_error_detail(
     return {"error": detail_text}
 
 
+# Payload of the Anthropic Messages request being served, per asyncio task.
+# Read by `CopilotMessagesProxy._upstream_target` to decide the vision header.
+_MESSAGES_BODY: contextvars.ContextVar = contextvars.ContextVar('lb_messages_body', default=None)
+
+
+class CopilotMessagesProxy(ClaudeProxy):
+    """GitHub Copilot as an Anthropic Messages upstream.
+
+    Verified live on 2026-10-17: `POST {session_base_url}/v1/messages` on a
+    business-seat account returns a standard Anthropic body, and `stream: true`
+    returns standard Anthropic SSE (`message_start`, `content_block_start`,
+    `content_block_delta` with `text_delta`). So every piece of `ClaudeProxy`
+    applies — circuit breaker, usage accounting, stream semantics — and only
+    the target differs.
+
+    Three Copilot-specific facts live in `_upstream_target`:
+
+    * the path is `/v1/messages`, **not** `/anthropic/v1/messages`
+    * the credential is a short-lived session token that must be exchanged
+      asynchronously and refreshed before expiry, so it is fetched per attempt
+      rather than read off the endpoint
+    * the editor headers are mandatory — without them GitHub answers 403
+      «Please only use approved clients for Copilot»
+
+    Claude availability depends on the account's SKU: the enterprise seat
+    serves zero Claude models while the business seats each serve ten
+    (2026-10-17). That is ordinary per-endpoint model gating, handled by
+    `CopilotEndpoint.supports()`, not special-cased here.
+    """
+
+    def __init__(self, owner: "CopilotProxy"):
+        super().__init__(owner.load_balancer, owner.api_key, provider='copilot')
+        # Share the owner's client so pool limits, h2 settings and the
+        # connection-retirement logic apply to this traffic too.
+        self.client = owner.client
+        self.owner = owner
+
+    async def _upstream_target(self, endpoint, model=None) -> tuple:
+        session = await self.owner.get_session_token(endpoint)
+        base = (getattr(endpoint, 'session_base_url', None) or COPILOT_DEFAULT_BASE_URL).rstrip('/')
+        headers = {
+            "Authorization": f"Bearer {session}",
+            "Content-Type": "application/json",
+            "Editor-Version": COPILOT_HEADERS["Editor-Version"],
+            "Editor-Plugin-Version": COPILOT_HEADERS["Editor-Plugin-Version"],
+            "Copilot-Integration-Id": COPILOT_HEADERS["Copilot-Integration-Id"],
+            "User-Agent": COPILOT_HEADERS["User-Agent"],
+        }
+        # Vision is gated by the single shared detector; a miss would send an
+        # image-bearing request upstream without the header (see CLAUDE.md).
+        if payload_has_image(_MESSAGES_BODY.get() or {}):
+            headers["Copilot-Vision-Request"] = "true"
+        return f"{base}/v1/messages", headers
+
+    async def proxy_request(self, body: dict, stream: bool = False, request_id: Optional[str] = None):
+        # `_upstream_target` needs the payload to decide the vision header, and
+        # the base class does not pass it through. A ContextVar rather than an
+        # attribute: one pool instance serves concurrent requests, and an
+        # attribute would let two of them clobber each other's body — sending
+        # the vision header derived from somebody else's payload.
+        token = _MESSAGES_BODY.set(body)
+        try:
+            return await super().proxy_request(body, stream=stream, request_id=request_id)
+        finally:
+            _MESSAGES_BODY.reset(token)
+
+
 class CopilotProxy:
     """代理 GitHub Copilot 的 /chat/completions 与 /responses 端点。
 
@@ -4301,6 +5404,12 @@ class CopilotProxy:
     # 次重试 (20s) ≈ 40s 出错，比之前 60s + 60s ≈ 120s+ 的体感好非常多；线上需要
     # 恢复旧行为设 `COPILOT_POOL_ACQUIRE_TIMEOUT=60` 即可。
     POOL_ACQUIRE_TIMEOUT = float(os.getenv("COPILOT_POOL_ACQUIRE_TIMEOUT", "20"))
+    # Retire a pooled h2 connection once its outbound stream id reaches this,
+    # so we rotate before GitHub's undocumented ceiling refuses us. 2026-10-17:
+    # refusals began somewhere below stream 683 on a connection that had served
+    # ~340 streams; 400 leaves a wide margin and still rotates rarely. Set 0 to
+    # disable proactive rotation (reactive retirement on REFUSED_STREAM stays).
+    H2_RETIRE_STREAM_ID = int(os.getenv("COPILOT_H2_RETIRE_STREAM_ID", "400"))
     # 上游 TCP 探针缓存：PoolTimeout 时 await 一次 DNS+TCP 探针到 Copilot
     # 上游，用来把"本地池满"和"上游握手挂"区分开。缓存 5s 以避免密集失败时探针风暴。
     UPSTREAM_PROBE_CACHE_TTL = float(os.getenv("COPILOT_UPSTREAM_PROBE_CACHE_TTL", "5"))
@@ -4356,6 +5465,10 @@ class CopilotProxy:
         self._stream_overload_since: dict[str, float] = {}
         self.stream_disconnects_detected_total = 0
         self.stream_forced_releases_total = 0
+        # Why each pooled h2 connection was taken out of service, by reason.
+        # Keyed rather than a single counter so «the server refused us» and «we
+        # rotated before it could» stay distinguishable in the metric.
+        self.h2_connections_retired_total: dict[str, int] = {}
         # Streams that received upstream headers but produced no content within
         # COPILOT_STREAM_PREFIRST_CONTENT_WARN_SECONDS. Observation only: it makes
         # the ~120s upstream cancellation visible while still in progress instead
@@ -4517,6 +5630,71 @@ class CopilotProxy:
                    "threshold_seconds": threshold},
         )
         return 1
+
+    @property
+    def messages_pool(self) -> "CopilotMessagesProxy":
+        """This account pool viewed as an Anthropic Messages upstream.
+
+        Built lazily and cached: it shares this proxy's load balancer and httpx
+        client, so circuit state, pool limits and h2 connection retirement are
+        the same objects — two views of one upstream, not two upstreams.
+        """
+        pool = getattr(self, '_messages_pool', None)
+        if pool is None:
+            pool = self._messages_pool = CopilotMessagesProxy(self)
+        return pool
+
+    def _retire_h2_connection(self, reason: str, *, min_stream_id=None) -> int:
+        """Take pooled h2 connections out of service and record why.
+
+        Returns how many were retired, so callers can tell «we rotated» from
+        «there was nothing to rotate» instead of assuming.
+        """
+        counts = getattr(self, 'h2_connections_retired_total', None)
+        if counts is None:
+            # Several harnesses build this proxy via object.__new__ and set
+            # attributes by hand; a new counter must not become a crash there.
+            counts = self.h2_connections_retired_total = {}
+        result = _retire_h2_connections(self.client, reason=reason, min_stream_id=min_stream_id)
+        if result['error']:
+            logger.warning(
+                "[Copilot] h2 connection retirement could not inspect the pool (%s); "
+                "see tests/test_h2_connection_lifecycle.py::PoolContractTests",
+                result['error'],
+            )
+        if not result['retired']:
+            return 0
+        counts[reason] = counts.get(reason, 0) + 1
+        logger.warning(
+            "[Copilot] retired %d pooled HTTP/2 connection(s) (%s); in-flight streams drain, "
+            "new streams open a fresh connection",
+            result['retired'], reason,
+            extra={"kind": "copilot_h2_connection_retired",
+                   "retirement_reason": reason,
+                   "retired_connections": result['retired'],
+                   "h2_stream_id_watermark": result['stream_id_watermark']},
+        )
+        return result['retired']
+
+    def _rotate_h2_connections(self, *, stalled: int = 0) -> int:
+        """Periodic rotation: retire connections the evidence disqualifies.
+
+        Two independent triggers, both cheap and both graceful:
+
+        * a stream silent for the stall threshold after upstream headers. The
+          stream is left alone — upstream cancelled it at 120.0s anyway — but a
+          connection behaving like that should not receive new streams.
+        * an outbound stream id past `H2_RETIRE_STREAM_ID`. GitHub's own ceiling
+          is undocumented; production met it somewhere below 683. Rotating on
+          our own schedule means never discovering it the hard way.
+        """
+        retired = 0
+        if stalled:
+            retired += self._retire_h2_connection('prefirst_content_stall')
+        if self.H2_RETIRE_STREAM_ID:
+            retired += self._retire_h2_connection('stream_id_cap',
+                                                  min_stream_id=self.H2_RETIRE_STREAM_ID)
+        return retired
 
     def _unregister_stream(self, connection_id: Optional[str]):
         if connection_id:
@@ -4813,10 +5991,11 @@ class CopilotProxy:
                         self._stream_overload_since.pop("shared_pool", None)
 
                     stall_threshold = LB_SETTINGS.copilot_stream_prefirst_content_warn_seconds
+                    stalled_this_tick = 0
                     for connection_id, item in list(self._stream_connections.items()):
                         # Pure observation, evaluated regardless of pool pressure: a
                         # stream silent after headers is interesting on an idle pod too.
-                        self._note_prefirst_content_stall(connection_id, stall_threshold)
+                        stalled_this_tick += self._note_prefirst_content_stall(connection_id, stall_threshold)
                         overload_since = self._stream_overload_since.get("shared_pool")
                         if overload_since is None or now - overload_since < overload_grace:
                             item["disconnected_since"] = None
@@ -4851,6 +6030,12 @@ class CopilotProxy:
                         if task is not None and not task.done():
                             task.cancel()
                         await item["release"]()
+
+                    # Connection hygiene, once per tick rather than per stream:
+                    # a stalled stream and an ageing stream id are both reasons
+                    # to stop putting NEW streams on that connection. Graceful,
+                    # so anything still streaming on it is untouched.
+                    self._rotate_h2_connections(stalled=stalled_this_tick)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
@@ -5182,7 +6367,8 @@ class CopilotProxy:
 
     def _record_usage(self, endpoint: CopilotEndpoint, model: str, input_tokens: int, output_tokens: int, elapsed: float,
                       cache_creation_tokens: int = 0, cache_read_tokens: int = 0,
-                      api_type: str = "chat", *, generation_outcome="completed", usage_fields=None):
+                      api_type: str = "chat", *, generation_outcome="completed", usage_fields=None,
+                      image_tokens=None):
         # Prometheus histogram（提供 p50/p95/p99 分位数观测）
         if generation_outcome == "completed":
             LATENCY_HISTOGRAM.observe("copilot", api_type, elapsed, tenant=_CURRENT_TENANT.get())
@@ -5207,7 +6393,7 @@ class CopilotProxy:
         self.global_stats.successful_requests += int(generation_outcome == "completed")
         self.global_stats.total_requests += 1
         record_copilot_estimate(endpoint.model_stats[model],model,input_tokens,output_tokens,
-                                cache_creation_tokens,cache_read_tokens,usage_fields)
+                                cache_creation_tokens,cache_read_tokens,usage_fields,image_tokens)
         if usage_store and (usage_fields is None or usage_fields):
             usage_store.record(model, input_tokens, output_tokens,
                                cache_creation_tokens, cache_read_tokens,
@@ -5219,18 +6405,16 @@ class CopilotProxy:
 
     @staticmethod
     def _has_image(body: dict) -> bool:
-        msgs = body.get("messages")
-        if not isinstance(msgs, list):
-            msgs = body.get("input")
-        if not isinstance(msgs, list):
-            return False
-        for m in msgs:
-            content = m.get("content") if isinstance(m, dict) else None
-            if isinstance(content, list):
-                for c in content:
-                    if isinstance(c, dict) and c.get("type") in ("image_url", "input_image"):
-                        return True
-        return False
+        """Gates `Copilot-Vision-Request`. Delegated, never reimplemented.
+
+        This used to walk only the top level of messages/input and only accept a
+        list-shaped `content`, so an image in tool output, under a mapping
+        `content`, typed `image` rather than `input_image`, or given as a bare
+        `data:` URL was invisible — and the request then went upstream without
+        the vision header. It also disagreed with the `image_count` the budget
+        event logged for the same body (observed 2026-10-16: 16 versus False).
+        """
+        return payload_has_image(body)
 
     @staticmethod
     def _strip_input_item_ids(body: dict, api_type: str) -> int:
@@ -5640,6 +6824,98 @@ class CopilotProxy:
                                  disconnect_checker=disconnect_checker,
                                  request_id=request_id)
 
+    async def proxy_images(self, request: "ImageRequest", operation: str,
+                           request_id: Optional[str] = None):
+        """代理 GHCP `/v1/images/{generations,edits}`，只有非流式。
+
+        不复用 `_proxy`：那里绝大部分是 Responses 的 opaque-state / 会话亲和 /
+        流式机制，图像请求一样都没有。保留的是同一套规则 —— 候选只经
+        `supports(model, 'images')`、admission lease exactly-once 结算、只有显式
+        429 与「未执行」的传输失败可以重试、执行状态不明不重放（每次生成都计费）、
+        200 但无 `data` 判失败、`model_not_supported` 交给路由层 fallback。
+        """
+        api_type = "images"
+        model = request.model
+        start_time = time.time()
+        tried = set()
+        last_error: Optional[Exception] = None
+        max_retries = 3
+        content, content_headers = request.encode(model)
+        for attempt in range(max_retries):
+            endpoint = self._select_endpoint(model, api_type, tried=tried, body=request.fields)
+            if not endpoint:
+                if self.supports_model(model, api_type):
+                    raise self.load_balancer.unavailable(
+                        [ep for ep in self.load_balancer.endpoints if ep.supports(model, api_type)],
+                        model=model, api_type=api_type, payload=request.fields)
+                raise HTTPException(status_code=404, detail={"error": {
+                    "code": "unsupported_model", "message": "No configured Copilot route for this model"}})
+            tried.add(endpoint.name)
+            lease = await self.load_balancer.on_request_start(
+                endpoint, model=model, api_type=api_type, payload=request.fields)
+            settled = False
+
+            async def settle(success: bool, is_client_error: bool = False, *, cancelled=False):
+                nonlocal settled
+                if not settled:
+                    settled = True
+                    await _finish_cleanup(self.load_balancer.on_request_end(
+                        endpoint, success=success, is_client_error=is_client_error,
+                        lease=lease, cancelled=cancelled))
+            try:
+                headers = {**(await self._build_headers(endpoint, request.has_image)), **content_headers}
+                url = f"{endpoint.session_base_url}/v1/images/{operation}"
+                logger.info(f"[Copilot images][{model}] -> {endpoint.name} {operation} (attempt {attempt + 1})")
+                response = await inference_call(self.client.post(url, content=content, headers=headers),
+                                                'copilot', api_type, model=model, endpoint=endpoint.name)
+                if response.status_code >= 400:
+                    body_text = response.text
+                    if self._is_unsupported_model_error(response.status_code, body_text):
+                        await settle(False, True)
+                        raise _UnsupportedModelError(f"{response.status_code}: {body_text[:200]}")
+                    response.raise_for_status()
+                result = _buffered_result(self, endpoint, response, model, api_type, start_time,
+                                          _request_id_response_headers(request_id))
+                success, neutral = _buffered_settlement(result)
+                await settle(success, neutral)
+                return result
+            except (_UnsupportedModelError, _SemanticResponseError) as exc:
+                await settle(False, getattr(exc, "neutral", True))
+                raise
+            except HTTPException:
+                await settle(False, endpoint.auth_unhealthy)
+                raise
+            except httpx.HTTPStatusError as e:
+                self.global_stats.total_errors += 1
+                status = e.response.status_code
+                await settle(False, self._classify_upstream_failure(status, request_is_stateful=False))
+                if _retry_rejected_response(e.response, attempt, max_retries):
+                    await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
+                    continue
+                detail = _build_upstream_error_detail(
+                    status, e.response.text, "Copilot", endpoint.name,
+                    content_type=e.response.headers.get("content-type", ""),
+                    upstream_headers=e.response.headers, lb_request_id=request_id)
+                _account_terminal_http_error(self, endpoint, model, start_time, api_type, e.response)
+                raise HTTPException(status_code=status, detail=detail,
+                                    headers=_http_error_headers(e.response))
+            except asyncio.CancelledError:
+                await settle(False, True, cancelled=True)
+                raise
+            except Exception as e:
+                last_error = e
+                self.global_stats.total_errors += 1
+                logger.error(f"[Copilot images] {endpoint.name} failed: {type(e).__name__}")
+                await settle(False, isinstance(e, httpx.PoolTimeout) or _graceful_shutdown_failure(e))
+                if _may_replay_transport(e, attempt, max_retries):
+                    await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
+                    continue
+                break
+        raise HTTPException(status_code=503 if _replay_safe_transport_failure(last_error) else 502,
+                            detail={"error": {"code": "upstream_request_failed",
+                                              "message": "Copilot image request failed. Ambiguous execution failures are not replayed.",
+                                              "failure_type": type(last_error).__name__}})
+
     async def _proxy(self, body: dict, stream: bool, api_type: str, disconnect_checker=None,
                      request_id: Optional[str] = None):
         model = body.get("model", "unknown")
@@ -5890,7 +7166,7 @@ class CopilotProxy:
                     await end_attempt(success=False,
                                       is_client_error=isinstance(e, httpx.PoolTimeout) or _graceful_shutdown_failure(e),
                                       failure_scope=_copilot_failure_scope(exception=e))
-                    if _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                    if _may_replay_transport(e, attempt, max_retries):
                         await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                         continue
                     break
@@ -6018,6 +7294,13 @@ class CopilotProxy:
                                 recovery: Optional["_OpaqueStateRecovery"] = None) -> StreamingResponse:
         """流式请求，复用 AzureOpenAIProxy._stream_response 同款 pump + heartbeat + sent_any_chunk 守卫架构"""
         proxy_self = self
+        # Freeze rollout selection before iteration; later settings changes cannot
+        # switch an in-flight stream back to incompatible upstream IDs.
+        identity_mode = (LB_SETTINGS.copilot_responses_item_id_mode
+                         if api_type == 'responses' and model in LB_SETTINGS.copilot_responses_item_id_models
+                         else 'off')
+        identity_summary = {}
+        identity_reported = False
         tried = {endpoint.name}
         if recovery is None:  # 直接调用（测试 / 低层调用者）也要有预算
             recovery = _OpaqueStateRecovery(self, api_type)
@@ -6064,13 +7347,15 @@ class CopilotProxy:
                 md["request_id"] = request_id
             return md
 
-        async def end_current_request(success: bool, is_client_error: bool = False, *, cancelled=False, failure_scope="endpoint"):
+        async def end_current_request(success: bool, is_client_error: bool = False, *, cancelled=False, failure_scope="endpoint",
+                                      payload_scoped=False):
             if not request_lease["active"]:
                 return
             current = request_lease["endpoint"]
             await proxy_self.load_balancer.on_request_end(
                 current, success=success, is_client_error=is_client_error,
-                lease=request_lease["lease"], cancelled=cancelled, failure_scope=failure_scope
+                lease=request_lease["lease"], cancelled=cancelled, failure_scope=failure_scope,
+                payload_scoped=payload_scoped
             )
             request_lease["active"] = False
 
@@ -6089,6 +7374,15 @@ class CopilotProxy:
                 proxy_self._stream_connections[connection_id]["endpoint"] = current.name
 
         async def release_abandoned_request():
+            nonlocal identity_reported
+            if identity_mode != 'off' and not identity_reported:
+                identity_reported = True
+                try:
+                    _record_identity_summary(proxy_self, identity_mode, identity_summary, model, request_id)
+                except Exception:
+                    # A diagnostic bug must not strand the active lease/response.
+                    log_event({'kind': 'copilot_response_identity', 'identity_mode': identity_mode,
+                               'reason': 'identity_transform_error'})
             # Client disconnect / generator close is local, not endpoint health evidence.
             await end_current_request(success=False, is_client_error=True, cancelled=True)
             proxy_self._unregister_stream(connection_id)
@@ -6132,7 +7426,6 @@ class CopilotProxy:
             current_headers = headers
             input_tokens = 0
             output_tokens = 0
-            cache_read_tokens = 0
             sent_any_chunk = False
             saw_completion = False
             # 每请求一次的 401 auth repair 预算，**与 attempt 计数解耦**（见下方
@@ -6194,6 +7487,8 @@ class CopilotProxy:
                 stream_state["attempt"] = attempt
                 response = None
                 observation = None
+                identity = None
+                identity_current_bytes = 0
                 pump_task = None
                 protocol_metrics.clear()
                 last_upstream_activity = None
@@ -6203,7 +7498,33 @@ class CopilotProxy:
                     last_upstream_activity = time.monotonic()
                     proxy_self._touch_stream(connection_id)
 
+                def track_identity_bytes():
+                    nonlocal identity_current_bytes, identity
+                    try:
+                        size = identity.summary()['mapping_bytes'] if identity is not None else 0
+                    except Exception:
+                        identity_summary['failure_reason'] = 'identity_transform_error'
+                        if identity_mode == 'stabilize':
+                            raise IdentityNormalizationError('identity_transform_error') from None
+                        # Observation must fail open, including its diagnostics.
+                        try:
+                            identity.close()
+                        except Exception:
+                            pass
+                        identity = None
+                        size = 0
+                    proxy_self.responses_item_identity_mapping_bytes = (
+                        getattr(proxy_self, 'responses_item_identity_mapping_bytes', 0) + size - identity_current_bytes)
+                    identity_current_bytes = size
+
                 try:
+                    if identity_mode != 'off':
+                        try:
+                            identity = ResponsesItemIdentity(mode=identity_mode, max_frame_bytes=PER_PENDING_EVENT)
+                        except Exception:
+                            identity_summary['failure_reason'] = 'identity_transform_error'
+                            if identity_mode == 'stabilize':
+                                raise IdentityNormalizationError('identity_transform_error') from None
                     req = proxy_self.client.build_request("POST", current_url, json=body, headers=current_headers)
                     body_bytes_size = len(req.content)
                     async with aclosing(_await_with_heartbeat(
@@ -6232,7 +7553,6 @@ class CopilotProxy:
                     # 给客户端 SSE 消费者，客户端 SDK 解析失败自己报 "HTML error page"。
                     # 现在同 status>=400 分支合并成一条 HTML 路径，都触发软熔断。
                     upstream_ct = response.headers.get("content-type", "") if response is not None else ""
-                    upstream_ct_is_html = upstream_ct.strip().lower().startswith("text/html")
                     if response.status_code >= 400 or invalid_stream_type(upstream_ct):
                         error_body = await _bounded_error_body(response)
                         try:
@@ -6259,8 +7579,7 @@ class CopilotProxy:
                             lb_request_id=request_id,
                         )
                         is_client_error = is_client_error or _request_local_rejection(upstream_detail)
-                        # 日志只截断 + 标注是否 HTML
-                        log_snippet = error_text[:300].replace("\n", " ") if error_text else ""
+                        # 日志只记状态码与是否 HTML，不带上游正文
                         is_html = upstream_detail.get("error", {}).get("code") == "upstream_html_error"
                         if is_html:
                             ids = upstream_detail["error"].get("upstream_ids") or {}
@@ -6405,38 +7724,76 @@ class CopilotProxy:
                             sent_any_chunk = True
                             chunks_yielded_count += 1
                             proxy_self._note_stream_content(connection_id)
-                            observation.observe(frame)
-                            first_event_name = observation.first_event
-                            last_event_name = observation.last_event
-                            saw_completion = observation.terminal is not None
-                            input_tokens = observation.input_tokens
-                            output_tokens = observation.output_tokens
-                            cache_read_tokens = observation.cache_read_tokens
-                            stream_state.update(
-                                chunks_yielded=chunks_yielded_count,
-                                first_event=first_event_name, last_event=last_event_name,
-                                saw_completion=saw_completion, sent_any_chunk=sent_any_chunk,
-                                input_tokens=input_tokens, output_tokens=output_tokens,
-                            )
-                            if observation.terminal:
-                                success = observation.outcome == "completed"
-                                # Settle before offering the terminal: clients may stop
-                                # immediately at it. Later transport close is cleanup,
-                                # not a second generation outcome or replay trigger.
-                                await end_current_request(success=success, is_client_error=observation.neutral or observation.outcome == "incomplete")
-                                if success:
-                                    # 恢复只有走到合法终端事件才算成功：上游接受了改写
-                                    # 后的请求但流仍被截断，不能记 succeeded（否则
-                                    # succeeded 会变成「上游收下了」而不是「用户拿到了」）。
-                                    recovery.note_succeeded()
-                                _record_observation_usage(proxy_self,current_endpoint,model,start_time,observation)
-                                _emit_stream_end(observation.terminal, logging.INFO if success else logging.WARNING,
-                                                 terminal_valid=True, account_neutral=observation.neutral)
+                            output_frame = frame
+                            rewritten_size = 0
+                            if identity is not None:
+                                try:
+                                    output_frame = identity.transform(frame)
+                                    track_identity_bytes()
+                                except Exception as exc:
+                                    _preserve_identity_failure_usage(observation, frame)
+                                    if identity_mode == 'stabilize':
+                                        if isinstance(exc, IdentityNormalizationError):
+                                            raise
+                                        raise IdentityNormalizationError('identity_transform_error') from None
+                                    # An observer implementation failure must not change serving.
+                                    identity_summary['failure_reason'] = 'identity_transform_error'
+                                    try:
+                                        identity.close()
+                                    except Exception:
+                                        pass
+                                    identity = None
+                                    track_identity_bytes()
+                            if output_frame is not frame:
+                                rewritten_size = len(output_frame)
+                                try:
+                                    _STREAM_BUFFER_BUDGET.acquire(rewritten_size)
+                                except _LocalStreamLimit:
+                                    _preserve_identity_failure_usage(observation, frame)
+                                    raise IdentityNormalizationError('identity_mapping_limit') from None
+                            try:
+                                observation.observe(output_frame)
+                                first_event_name = observation.first_event
+                                last_event_name = observation.last_event
+                                saw_completion = observation.terminal is not None
+                                input_tokens = observation.input_tokens
+                                output_tokens = observation.output_tokens
+                                stream_state.update(
+                                    chunks_yielded=chunks_yielded_count,
+                                    first_event=first_event_name, last_event=last_event_name,
+                                    saw_completion=saw_completion, sent_any_chunk=sent_any_chunk,
+                                    input_tokens=input_tokens, output_tokens=output_tokens,
+                                )
+                                if observation.terminal:
+                                    success = observation.outcome == "completed"
+                                    # Settle before offering the terminal: clients may stop
+                                    # immediately at it. Later transport close is cleanup,
+                                    # not a second generation outcome or replay trigger.
+                                    # Upstream accepted the stream and then declared this
+                                    # generation failed: the body may be the cause, so a
+                                    # resend of the same body is not a new health signal.
+                                    await end_current_request(success=success, is_client_error=observation.neutral or observation.outcome == "incomplete",
+                                                              payload_scoped=observation.terminal == "failed")
+                                    if success:
+                                        # 恢复只有走到合法终端事件才算成功：上游接受了改写
+                                        # 后的请求但流仍被截断，不能记 succeeded（否则
+                                        # succeeded 会变成「上游收下了」而不是「用户拿到了」）。
+                                        recovery.note_succeeded()
+                                    _record_observation_usage(proxy_self,current_endpoint,model,start_time,observation)
+                                    _emit_stream_end(observation.terminal, logging.INFO if success else logging.WARNING,
+                                                     terminal_valid=True, account_neutral=observation.neutral,
+                                                     upstream_error_code=observation.upstream_error_code,
+                                                     upstream_error_type=observation.upstream_error_type,
+                                                     payload_fingerprint=request_lease["lease"].payload_fingerprint
+                                                     if request_lease.get("lease") is not None else None)
+                                    note_content_offered(observation.frame_has_content)
+                                    yield wire_output.frame(output_frame)
+                                    return
                                 note_content_offered(observation.frame_has_content)
-                                yield wire_output.frame(frame)
-                                return
-                            note_content_offered(observation.frame_has_content)
-                            yield wire_output.frame(frame)
+                                yield wire_output.frame(output_frame)
+                            finally:
+                                if rewritten_size:
+                                    _STREAM_BUFFER_BUDGET.release(rewritten_size)
                     proxy_self.stream_truncated_no_completion_total += 1
                     proxy_self._record_truncation(model, api_type)
                     await end_current_request(success=False)
@@ -6444,6 +7801,15 @@ class CopilotProxy:
                         api_type, "upstream_truncated", "Upstream ended without a valid terminal; cause undetermined",
                         metadata=_sse_error_metadata())
                     _emit_stream_end("truncated", logging.ERROR, terminal_valid=False)
+                    return
+
+                except IdentityNormalizationError as e:
+                    identity_summary['failure_reason'] = e.reason
+                    await end_current_request(success=False, is_client_error=True)
+                    yield _sse_terminal_error(api_type, e.reason,
+                        "Response message identity could not be safely normalized; generation was not replayed.",
+                        metadata=_sse_error_metadata())
+                    _emit_stream_end(e.reason, logging.WARNING, account_neutral=True, terminal_valid=False)
                     return
 
                 except (_LocalStreamLimit, _LocalObserverError) as e:
@@ -6572,13 +7938,19 @@ class CopilotProxy:
                             "upstream_probe": probe_snapshot,
                         },
                     )
+                    # 先退休连接，再决定是否重试：REFUSED_STREAM 是**连接**层面的
+                    # 声明，在同一条连接上重试必然再被拒。2026-10-17 实测
+                    # 685→689 / 695→699 / 697→701 三对，就是这么来的。
+                    if _protocol_evidence_retires_connection(e):
+                        proxy_self._retire_h2_connection('refused_stream')
+
                     await end_current_request(success=False,
                                               is_client_error=_graceful_shutdown_failure(e),
                                               failure_scope=_copilot_failure_scope(exception=e))
 
                     # POST replay 只在 connect/pool 类瞬时失败允许（不 replay read/write timeout、协议错）
                     # 且 response 必须是 None（未拿到任何响应字节）
-                    if response is None and not sent_any_chunk and _replay_safe_transport_failure(e) and attempt < max_retries - 1:
+                    if response is None and not sent_any_chunk and _may_replay_transport(e, attempt, max_retries):
                         await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                         new_endpoint = proxy_self._select_endpoint(model, api_type, pinned=stateful_pin,
                                                                  session_key=session_key, tried=tried, body=body)
@@ -6627,6 +7999,27 @@ class CopilotProxy:
                     return
 
                 finally:
+                    try:
+                        if identity is not None:
+                            summary = identity.summary()
+                            for key in ('drift_items', 'rewritten_frames', 'mapped_items', 'aliases', 'unsupported_events'):
+                                identity_summary[key] = identity_summary.get(key, 0) + summary.get(key, 0)
+                            identity_summary['peak_mapping_bytes'] = max(
+                                identity_summary.get('peak_mapping_bytes', 0), summary.get('peak_mapping_bytes', 0))
+                            for key in ('failure_reason', 'unsupported_reason'):
+                                if summary.get(key):
+                                    identity_summary[key] = summary[key]
+                    except Exception:
+                        identity_summary['failure_reason'] = 'identity_transform_error'
+                    finally:
+                        try:
+                            if identity is not None:
+                                identity.close()
+                        except Exception:
+                            identity_summary['failure_reason'] = 'identity_transform_error'
+                        proxy_self.responses_item_identity_mapping_bytes = (
+                            getattr(proxy_self, 'responses_item_identity_mapping_bytes', 0) - identity_current_bytes)
+                        identity_current_bytes = 0
                     timing_end_stream()
                     note_stream_end(observation)
                     _record_observation_usage(proxy_self,current_endpoint,model,start_time,observation)
@@ -6889,10 +8282,67 @@ def expand_env_vars(value: str) -> str:
     return re.sub(pattern, replace, value)
 
 
+def resolve_credential(value, *, field: str) -> str:
+    """Expand `${ENV}` in a credential, refusing to produce a blank one.
+
+    `expand_env_vars` substitutes a missing variable with the empty string, and
+    nothing downstream rejects an empty token: the endpoint is built, logged as
+    «Loaded» and counted in `/config/effective`, and the only symptom is 401s
+    from the upstream with nothing pointing at the typo. That was harmless while
+    every credential sat inline — there was no reference to get wrong — but once
+    they live in a Secret, one misspelled variable name is the expected failure
+    mode, so it has to be loud and early instead of silent and remote.
+
+    A **literal** empty value is still fine: `auth.api_key` is absent in
+    multi-tenant configs. Only a reference that resolves to nothing is an error,
+    which is what keeps an all-inline config loading byte-for-byte unchanged.
+
+    `field` names the config path (and, for endpoints, which one) because that
+    plus the variable name is the whole repair instruction. Neither is secret;
+    the resolved value is never included, not even the parts that did resolve.
+
+    The Copilot token path deliberately does **not** use this: it falls back to
+    the mounted credential cache and already warns that the rotated Secret is
+    not in use. That is resilience with somewhere to fall back to, which no
+    other provider has.
+    """
+    if not isinstance(value, str):
+        raise ValueError(f'{field} must be a string')
+    missing = [name for name in re.findall(r'\$\{([^}]+)\}', value)
+               if not os.environ.get(name, '').strip()]
+    if missing:
+        raise ValueError(
+            f'{field} references environment variable(s) '
+            f'{", ".join(sorted(set(missing)))} that are unset or empty. A blank '
+            f'credential would be accepted here and then rejected by the upstream, '
+            f'so the gateway refuses to start instead.')
+    return expand_env_vars(value)
+
+
+# config 声明的 per-model 路由基线，由 load_config 解析、lifespan 构建
+# KeyPolicyStore 时注入。走全局而不是加到 load_config 的返回元组里：那个元组有
+# 仓外调用方（release_probe 按四元组解包），而这里与 `API_KEY_TO_TENANT` 是同一个
+# 模式 —— 配置的唯一解析点写入，运行时只读。
+MODEL_ROUTING_BASELINE: Dict[str, dict] = {}
+# config `codex_models:` 段：Codex 选择器可见性的基线（策略库是 overlay）。
+CODEX_VISIBILITY_BASELINE: Dict[str, dict] = {}
+
+
 def load_config(config_path: str = "config.yaml") -> tuple:
     """返回 (ClaudeProxy, Optional[AzureOpenAIProxy], Optional[CopilotProxy], storage_config)"""
+    global MODEL_ROUTING_BASELINE, CODEX_VISIBILITY_BASELINE
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
+
+    # 校验放在最前面：这一段写错（provider id 拼错、段名拼错、同一个模型两种
+    # 拼法各写一条）不会有任何症状，规则只是静默无效。与 `${ENV}` 引用同一个
+    # 判断 —— 拒绝启动是唯一运维能据以行动的版本。
+    MODEL_ROUTING_BASELINE = parse_routing_baseline(config.get("model_routing"))
+    # 同理：模板写错、给 Claude 写规则都只会静默无效，所以拒绝启动。
+    CODEX_VISIBILITY_BASELINE = codex_catalog.parse_visibility(config.get("codex_models"))
+    if MODEL_ROUTING_BASELINE:
+        logger.info("[Routing] config baseline declares %d per-model rule(s): %s",
+                    len(MODEL_ROUTING_BASELINE), ", ".join(sorted(MODEL_ROUTING_BASELINE)))
 
     for ep_cfg in (config.get("github_copilot") or {}).get("endpoints", []):
         if "api_types" in ep_cfg:
@@ -6900,7 +8350,7 @@ def load_config(config_path: str = "config.yaml") -> tuple:
 
     lb_config = config.get("load_balancer", {})
     auth_config = config.get("auth", {}) or {}
-    api_key = expand_env_vars(auth_config.get("api_key", ""))
+    api_key = resolve_credential(auth_config.get("api_key", "") or "", field='auth.api_key')
     # P3.2: multi-tenant api_keys —— 与旧的 single api_key 并存，都注册到全局 map
     api_keys_dict = auth_config.get("api_keys")
     _register_api_keys(api_key, api_keys_dict)
@@ -6910,12 +8360,19 @@ def load_config(config_path: str = "config.yaml") -> tuple:
     # Databricks 端点
     endpoints = []
     for ep in config.get("endpoints", []):
+        auth = ep.get("auth", "token")
+        if auth not in DATABRICKS_AUTH_MODES:
+            raise ValueError(f'endpoints[{ep["name"]!r}].auth must be one of {DATABRICKS_AUTH_MODES}')
         endpoints.append(WorkspaceEndpoint(
             name=ep["name"],
             api_base=ep["api_base"],
-            token=expand_env_vars(ep["token"]),
+            # aad 端点没有 token；token 端点仍要求引用解析得到值（见 resolve_credential）。
+            token="" if auth == "aad" else resolve_credential(
+                ep["token"], field=f'endpoints[{ep["name"]!r}].token'),
             weight=ep.get("weight", 1),
             models=ep.get("models", []),
+            auth=auth,
+            unity_gateway_models=ep.get("unity_gateway_models", []),
         ))
         logger.info(f"Loaded Databricks endpoint: {ep['name']}")
 
@@ -6925,7 +8382,37 @@ def load_config(config_path: str = "config.yaml") -> tuple:
         circuit_breaker_threshold=lb_config.get("circuit_breaker_threshold", 5),
         circuit_breaker_timeout=lb_config.get("circuit_breaker_timeout", 60),
     )
-    claude_proxy = ClaudeProxy(load_balancer, api_key)
+    claude_proxy = ClaudeProxy(load_balancer, api_key, provider="databricks")
+
+    # Microsoft Foundry 的 Anthropic 面（可选）。与 azure_openai 是同一资源的两个
+    # 面：这里说 Anthropic Messages，路径同样是 {api_base}/anthropic/v1/messages，
+    # 所以复用 ClaudeProxy 全套机制（熔断、用量、流语义），只换鉴权头与模型 id。
+    # `deployments` 映射到 WorkspaceEndpoint.models，直接复用既有的按模型选端点 ——
+    # Foundry 没有 Models API，可用模型只能这样由运维声明。
+    foundry_config = config.get("azure_anthropic")
+    foundry_endpoints = []
+    for ep in (foundry_config or {}).get("endpoints", []):
+        foundry_endpoints.append(WorkspaceEndpoint(
+            name=ep["name"],
+            api_base=str(ep["api_base"]).rstrip("/"),
+            token=resolve_credential(
+                ep["api_key"], field=f'azure_anthropic.endpoints[{ep["name"]!r}].api_key'),
+            weight=ep.get("weight", 1),
+            models=ep.get("deployments", []),
+            provider="azure_anthropic",
+            auth_style=ep.get("auth_style", "x-api-key"),
+            anthropic_version=ep.get("anthropic_version", "2023-06-01"),
+        ))
+        logger.info("Loaded Foundry Anthropic endpoint: %s (deployments: %s)",
+                    ep["name"], ep.get("deployments", []))
+    if foundry_endpoints:
+        foundry_lb_config = (foundry_config or {}).get("load_balancer", lb_config)
+        claude_proxy.foundry = ClaudeProxy(LoadBalancer(
+            endpoints=foundry_endpoints,
+            strategy=foundry_lb_config.get("strategy", "least_requests"),
+            circuit_breaker_threshold=foundry_lb_config.get("circuit_breaker_threshold", 5),
+            circuit_breaker_timeout=foundry_lb_config.get("circuit_breaker_timeout", 60),
+        ), api_key, provider="azure_anthropic")
 
     # Azure OpenAI 端点（可选）
     azure_proxy = None
@@ -6934,12 +8421,20 @@ def load_config(config_path: str = "config.yaml") -> tuple:
         azure_lb_config = azure_config.get("load_balancer", lb_config)
         azure_endpoints = []
         for ep in azure_config.get("endpoints", []):
+            auth = ep.get("auth", "key")
+            if auth not in AZURE_AUTH_MODES:
+                raise ValueError(f'azure_openai.endpoints[{ep["name"]!r}].auth must be one of {AZURE_AUTH_MODES}')
             azure_endpoints.append(AzureOpenAIEndpoint(
                 name=ep["name"],
                 endpoint=ep["endpoint"],
-                api_key=expand_env_vars(ep["api_key"]),
+                # aad 端点没有 key；key 端点仍要求引用解析得到值（见 resolve_credential）。
+                api_key="" if auth == "aad" else resolve_credential(
+                    ep["api_key"], field=f'azure_openai.endpoints[{ep["name"]!r}].api_key'),
                 deployments=ep.get("deployments", []),
                 weight=ep.get("weight", 1),
+                auth=auth,
+                decision_deployments=_parse_decision_deployments(ep),
+                image_deployments=_parse_image_deployments(ep),
             ))
             logger.info(f"Loaded Azure OpenAI endpoint: {ep['name']} (deployments: {ep.get('deployments', [])})")
 
@@ -6967,6 +8462,10 @@ def load_config(config_path: str = "config.yaml") -> tuple:
             if gh_token in resolved_tokens:
                 raise ValueError("Duplicate Copilot credential resolution; refusing repeated account/legacy fallback")
             resolved_tokens.add(gh_token)
+            enabled_in_config = ep_cfg.get("enabled", True)
+            if not isinstance(enabled_in_config, bool):
+                raise ValueError(
+                    f"Copilot endpoint '{ep_cfg.get('name')}': enabled must be true or false")
             copilot_endpoints.append(CopilotEndpoint(
                 name=ep_cfg["name"],
                 github_token=gh_token,
@@ -6974,8 +8473,13 @@ def load_config(config_path: str = "config.yaml") -> tuple:
                 weight=ep_cfg.get("weight", 1),
                 models=ep_cfg.get("models", []) or [],
                 api_types=ep_cfg.get("api_types", ("responses", "chat")),
+                enabled_in_config=enabled_in_config,
             ))
-            logger.info(f"Loaded Copilot endpoint: {ep_cfg['name']} (models: {ep_cfg.get('models') or 'all'}, source: {token_source.get('type')})")
+            # inert 的账户不接流量，但仍然加载 —— 否则 Dashboard 没有可启用的对象。
+            # 日志必须说清楚，不然运维会以为写进配置就已经在服务了。
+            state = "in service" if enabled_in_config else "INERT (enabled: false in config)"
+            logger.info(f"Loaded Copilot endpoint: {ep_cfg['name']} [{state}] "
+                        f"(models: {ep_cfg.get('models') or 'all'}, source: {token_source.get('type')})")
 
         if copilot_endpoints:
             copilot_lb = LoadBalancer(
@@ -6994,11 +8498,16 @@ def load_config(config_path: str = "config.yaml") -> tuple:
         if isinstance(storage_config, dict):
             for k in ["password", "path"]:
                 if k in storage_config and isinstance(storage_config[k], str):
-                    storage_config[k] = expand_env_vars(storage_config[k])
+                    # The ledger password is a credential like any other; `path`
+                    # goes through the same gate because a blank path would make
+                    # the store write somewhere nobody chose.
+                    storage_config[k] = resolve_credential(
+                        storage_config[k], field=f'usage_storage.{k}')
         else:
             storage_config = {"type": "json", "path": "./usage_data"}
     else:
-        storage_config = {"type": "json", "path": expand_env_vars(config.get("usage_data_dir", "./usage_data"))}
+        storage_config = {"type": "json", "path": resolve_credential(
+            config.get("usage_data_dir", "./usage_data"), field='usage_data_dir')}
     return claude_proxy, azure_proxy, copilot_proxy, storage_config
 
 
@@ -7008,6 +8517,50 @@ proxy: Optional[ClaudeProxy] = None
 azure_proxy: Optional[AzureOpenAIProxy] = None
 copilot_proxy: Optional[CopilotProxy] = None
 usage_store: Optional[UsageDataStore] = None
+key_policy_store: Optional[KeyPolicyStore] = None
+credential_store: Optional[CredentialStore] = None
+
+# 进程内的 device flow 流水；device_code 只在这里，不落库不进日志。
+DEVICE_FLOWS = DeviceFlowRegistry()
+
+# 启动时由存储凭据构建出来的端点名，按 provider 分组。用于区分「配置声明」与
+# 「凭据录入」两个来源 —— 录入时拒绝与配置同名，避免静默遮蔽。
+CREDENTIAL_SOURCED_ACCOUNTS: Dict[str, tuple] = {}
+
+# 每租户的进程内请求计数。重启归零，不代表密钥未被使用；Dashboard 与 admin
+# 响应都按此措辞标注。租户名不是凭据，这里不保存任何密钥材料。
+TENANT_USAGE: Dict[str, dict] = {}
+
+
+def _note_tenant_request(tenant: str) -> None:
+    item = TENANT_USAGE.setdefault(tenant, {'requests': 0, 'last_used_at': None})
+    item['requests'] += 1
+    item['last_used_at'] = time.time()
+
+
+def _allowed_providers(tenant: str) -> frozenset:
+    """未配置策略存储时不施加限制，保持既有 key 行为不变。"""
+    if key_policy_store is None:
+        return ALL_PROVIDERS
+    return key_policy_store.allowed(tenant)
+
+
+def _provider_allowed(provider: str, tenant: Optional[str] = None) -> bool:
+    return provider in _allowed_providers(tenant if tenant is not None else _CURRENT_TENANT.get())
+
+
+def _reject_provider(allowed: frozenset, model: str = ""):
+    """策略拒绝用 403，与「无可用端点」的 404 区分，便于客户端分清原因。"""
+    raise HTTPException(
+        status_code=403,
+        detail={"error": {
+            "code": "provider_not_allowed",
+            "message": (f"This API key is not allowed to use the provider required for model "
+                        f"'{model}'." if model else
+                        "This API key is not allowed to use the required provider."),
+            "allowed_providers": sorted(allowed),
+        }},
+    )
 
 
 async def _stop_runtime(tasks, store, clients):
@@ -7044,7 +8597,7 @@ async def _stop_runtime(tasks, store, clients):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global proxy, azure_proxy, copilot_proxy, usage_store
+    global proxy, azure_proxy, copilot_proxy, usage_store, key_policy_store, credential_store
     app.state.lb_initialized = False
     # P3.1: OpenTelemetry tracing — opt-in via OTEL_ENABLED=true. Must run before
     # FastAPIInstrumentor sees any traffic, i.e. inside lifespan startup.
@@ -7059,6 +8612,71 @@ async def lifespan(app: FastAPI):
 
     usage_store = create_usage_store(storage_config)
     await usage_store.start()
+
+    # 独立于账本的小连接池：授权策略不该因为用量账本不健康而不可用。
+    # 加载失败不阻止启动 —— 此时不施加任何渠道限制，状态在 /stats 与
+    # Dashboard 上显式暴露，而不是静默。
+    key_policy_store = KeyPolicyStore(storage_config,
+                                      routing_baseline=MODEL_ROUTING_BASELINE,
+                                      codex_baseline=CODEX_VISIBILITY_BASELINE)
+    await key_policy_store.start()
+    policy_state = key_policy_store.status()
+    logger.info("[Policy] provider allow-list store: backend=%s state=%s tenants=%d "
+                "baseline_rules=%d",
+                policy_state["backend"], policy_state["state"], policy_state["tenants"],
+                policy_state["baseline_models"])
+    if policy_state["state"] != "loaded":
+        logger.warning("[Policy] provider allow-lists are NOT being enforced (state=%s); "
+                       "per-model routing serves the config baseline (%d rule(s)) "
+                       "until the overlay loads",
+                       policy_state["state"], policy_state["baseline_models"])
+    # 加载失败后继续重试，而不是等下一次滚动。过去这个 store 只在启动时读一次：
+    # 2026-10-26 数据库停机时每次发布都把运维配过的规则「清掉」（实际是回落基线），
+    # 而库恢复后仍要再滚一次 Pod 才认。任务挂在 lifespan 上与其他后台循环同生命周期。
+    policy_recovery_task: Optional[asyncio.Task] = None
+    if not key_policy_store.fully_loaded:
+        policy_recovery_task = asyncio.create_task(
+            key_policy_store.recover_until_loaded(), name='key-policy-recovery')
+
+    # 凭据录入的端点在这里并入：此刻还没有在途请求、没有既有熔断与会话亲和
+    # 状态，所以端点集合依然"固定在启动时"，只是来源从一处变两处。运行时增删
+    # 端点会重洗会话亲和哈希并打乱账户 pinning，那是有意避开的。
+    credential_store = CredentialStore(storage_config)
+    await credential_store.start()
+    cred_status = credential_store.status()
+    logger.info("[Credentials] backend=%s state=%s key=%s records=%d",
+                cred_status["backend"], cred_status["state"], cred_status["key"],
+                cred_status["records"])
+    if cred_status["records"] and cred_status["unopenable"]:
+        logger.warning("[Credentials] %d stored credential(s) cannot be unsealed; "
+                       "their endpoints are NOT created", cred_status["unopenable"])
+    CREDENTIAL_SOURCED_ACCOUNTS.clear()
+    for provider_id, owner, factory in (
+            ("databricks", proxy, WorkspaceEndpoint),
+            ("azure_openai", azure_proxy, AzureOpenAIEndpoint),
+            ("copilot", copilot_proxy, CopilotEndpoint)):
+        specs = credential_store.endpoint_specs(provider_id)
+        if not specs or owner is None:
+            if specs:
+                logger.warning("[Credentials] %d %s credential(s) stored but that provider is not "
+                               "configured; skipping", len(specs), provider_id)
+            continue
+        added = []
+        existing = {getattr(ep, "name", "") for ep in owner.load_balancer.endpoints}
+        for spec in specs:
+            if spec["name"] in existing:
+                logger.warning("[Credentials] %s/%s collides with a configured endpoint; skipping",
+                               provider_id, spec["name"])
+                continue
+            kwargs = dict(spec)
+            if provider_id == "azure_openai":
+                kwargs["endpoint"] = kwargs.pop("api_base", "") or ""
+            owner.load_balancer.endpoints.append(factory(**kwargs))
+            added.append(spec["name"])
+        if added:
+            CREDENTIAL_SOURCED_ACCOUNTS[provider_id] = tuple(added)
+            logger.info("[Credentials] %s endpoints from stored credentials: %s",
+                        provider_id, ", ".join(added))
 
     restore = usage_store.get_today_data()
     if restore and restore.get("models"):
@@ -7109,7 +8727,8 @@ async def lifespan(app: FastAPI):
         copilot_connection_monitor_task = asyncio.create_task(
             copilot_proxy.connection_monitor_loop()
         )
-    tasks = (copilot_warmup_task,copilot_bg_task,copilot_connection_monitor_task,copilot_pricing_task)
+    tasks = (copilot_warmup_task,copilot_bg_task,copilot_connection_monitor_task,copilot_pricing_task,
+             policy_recovery_task)
     clients = (proxy,azure_proxy,copilot_proxy)
     store = usage_store
     app.state.lb_initialized = True
@@ -7154,6 +8773,39 @@ async def _inject_request_id_middleware(request: Request, call_next):
     return response
 
 
+def _parse_decision_deployments(ep: dict) -> dict:
+    """`decision_deployments`：列表（对外名 = 部署名）或 {对外名: 部署名}。
+
+    写错没有症状（模型只是静默地不出现），所以与 `${ENV}` 引用同一个判断：拒绝启动。
+    同一个名字既是生成式部署又是判定部署也拒绝 —— 那会让它同时出现在两张候选表里。
+    """
+    return _parse_named_deployments(ep, "decision_deployments", ("deployments",))
+
+
+def _parse_image_deployments(ep: dict) -> dict:
+    """`image_deployments`：形状与校验同 `decision_deployments`，三张表两两不相交。"""
+    return _parse_named_deployments(ep, "image_deployments", ("deployments", "decision_deployments"))
+
+
+def _parse_named_deployments(ep: dict, key: str, disjoint_from: tuple) -> dict:
+    raw = ep.get(key)
+    if raw is None:
+        return {}
+    where = f'azure_openai.endpoints[{ep.get("name")!r}].{key}'
+    if isinstance(raw, list):
+        raw = {item: item for item in raw}
+    if not isinstance(raw, dict):
+        raise ValueError(f'{where} must be a list or a mapping')
+    for public, deployment in raw.items():
+        if not (isinstance(public, str) and public.strip() and isinstance(deployment, str) and deployment.strip()):
+            raise ValueError(f'{where} entries must be nonempty strings')
+    for other in disjoint_from:
+        overlap = set(raw) & set(ep.get(other) or [])
+        if overlap:
+            raise ValueError(f'{where} overlaps {other}: {sorted(overlap)}')
+    return dict(raw)
+
+
 def _admission_tenant(scope):
     sync_drain(INFERENCE_ADMISSION)
     key = _extract_api_key(Request(scope))
@@ -7182,18 +8834,40 @@ async def _read_bounded_request_body(request: Request):
         declared = 0
     if declared > MAX_RAW_REQUEST_SIZE:
         raise too_large()
+    encoding = request.headers.get('content-encoding', '').strip().lower()
+    if encoding not in ('', 'identity', 'zstd'):
+        note_failure('invalid_input', origin='client')
+        raise HTTPException(status_code=415, detail={'error':{
+            'code':'unsupported_content_encoding','message':'Only zstd request bodies are accepted.'}})
     parts = []
     size = 0
     lease = CURRENT_LEASE.get()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + REQUEST_BODY_TIMEOUT_SECONDS
+    stream = request.stream().__aiter__()
     try:
-        async with asyncio.timeout(REQUEST_BODY_TIMEOUT_SECONDS):
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > MAX_RAW_REQUEST_SIZE:
-                    raise too_large()
-                if lease:
-                    lease.reserve_body(len(chunk))
-                parts.append(chunk)
+        # 两道闸：连续 REQUEST_BODY_IDLE_SECONDS 没有字节（真的停滞）或超过总上限。
+        # 2026-12-12 起由纯总时长改来：~50 KB/s 上行传 8–15 MB 时数据一直在到，
+        # 却在 300s 被切断（14 次 408）。
+        while True:
+            wait = min(REQUEST_BODY_IDLE_SECONDS, deadline - loop.time())
+            if wait <= 0:
+                raise TimeoutError
+            try:
+                chunk = await asyncio.wait_for(stream.__anext__(), wait)
+            except StopAsyncIteration:
+                break
+            size += len(chunk)
+            if size > MAX_RAW_REQUEST_SIZE:
+                raise too_large()
+            if lease:
+                lease.reserve_body(len(chunk))
+            parts.append(chunk)
+        body = b''.join(parts)
+        if encoding == 'zstd':
+            body = _decode_zstd_body(body, too_large)
+            if lease and len(body) > size:
+                lease.reserve_body(len(body) - size)
     except AdmissionError as exc:
         request.state.lb_overloaded = True
         raise HTTPException(status_code=503, headers={'Retry-After':'1'}, detail={'error':{
@@ -7202,8 +8876,28 @@ async def _read_bounded_request_body(request: Request):
         note_failure('request_body_timeout', origin='client')
         raise HTTPException(status_code=408, detail={'error':{
             'code':'request_body_timeout','message':'Request upload did not finish within the body read budget.'}}) from None
-    request._body = b''.join(parts)
+    request._body = body
     return request._body
+
+
+def _decode_zstd_body(data: bytes, too_large):
+    """Codex `enable_request_compression` 发 zstd 请求体；解压后仍受 MAX_RAW_REQUEST_SIZE 约束。"""
+    import zstandard
+    try:
+        reader = zstandard.ZstdDecompressor().stream_reader(data)
+        out = bytearray()
+        while True:
+            block = reader.read(1 << 20)
+            if not block:
+                break
+            out += block
+            if len(out) > MAX_RAW_REQUEST_SIZE:
+                raise too_large()
+    except zstandard.ZstdError:
+        note_failure('invalid_input', origin='client')
+        raise HTTPException(status_code=400, detail={'error':{
+            'code':'invalid_content_encoding','message':'Request body is not valid zstd.'}}) from None
+    return bytes(out)
 
 
 @app.post("/v1/messages")
@@ -7224,6 +8918,14 @@ async def messages(request: Request, x_api_key: Optional[str] = Header(None, ali
     # P3.2: 记录租户名到 request.state，供 metrics / structured log 打 label
     request.state.tenant = _lookup_tenant(actual_key) or "default"
     _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
+    # 这个入口由说 Anthropic Messages 的那几个 provider 服务（ADB / GHCP / Foundry）。
+    # 只有当这个 key 一个都不允许时才拒 —— 以前这里硬判 'databricks'，那会在只放行
+    # Foundry 的 key 上错误地拒掉一个本可服务的请求。
+    allowed_providers = _allowed_providers(request.state.tenant)
+    messages_pools = _messages_pools(allowed_providers)
+    if not messages_pools:
+        _reject_provider(allowed_providers)
     set_parameter_policy(request.headers.get('x-lb-strict-parameters'), image_trim=request.headers.get('x-lb-image-trim'))
 
     # 读取原始请求体，先做粗暴上限保护避免 OOM，然后尝试压图
@@ -7270,7 +8972,8 @@ async def messages(request: Request, x_api_key: Optional[str] = Header(None, ali
     stream = body.get("stream", False)
     log_event({'kind': 'lb_request_received', 'request_id': request_id, 'body_size_bytes': body_size, 'stream': stream})
 
-    return await proxy.proxy_request(body, stream=stream, request_id=request_id)
+    return await _serve_messages_across_providers(
+        body, messages_pools, stream=stream, request_id=request_id)
 
 
 @app.post("/v1/messages/count_tokens")
@@ -7336,27 +9039,43 @@ def _extract_api_key(request: Request, x_api_key: Optional[str] = None) -> str:
 API_KEY_TO_TENANT: Dict[str, str] = {}
 
 
-def _register_api_keys(single_key: str, keys_dict: Optional[dict]) -> None:
-    """P3.2: 把配置里的 api_key/api_keys 规范化到 API_KEY_TO_TENANT。
-    - `auth.api_key: str`（旧配置）→ tenant "default"
-    - `auth.api_keys: {name: key}`（新配置）→ tenant name from dict key
-    两种可以共存；重复 key 后者覆盖前者并 log 一次警告。"""
-    API_KEY_TO_TENANT.clear()
+def _build_api_key_map(single_key: str, keys_dict: Optional[dict]) -> Dict[str, str]:
+    """把配置里的 api_key/api_keys 规范化成一份新的 map，不改全局状态。
+
+    单独拆出来是因为重读必须「先全部校验通过再替换」：旧实现一上来就
+    clear()，配置写坏时会把所有调用方锁在门外。
+    """
+    built: Dict[str, str] = {}
     if single_key:
-        API_KEY_TO_TENANT[single_key] = "default"
+        built[single_key] = "default"
     if keys_dict:
         for tenant_name, raw_key in keys_dict.items():
-            key = expand_env_vars(raw_key) if isinstance(raw_key, str) else raw_key
+            key = (resolve_credential(raw_key, field=f'auth.api_keys[{tenant_name!r}]')
+                   if isinstance(raw_key, str) else raw_key)
             if not isinstance(tenant_name, str) or not tenant_name.strip():
                 raise ValueError(f"auth.api_keys tenant name must be non-empty string, got {tenant_name!r}")
             if not isinstance(key, str) or not key:
                 raise ValueError(f"auth.api_keys[{tenant_name!r}] value must be non-empty string")
-            if key in API_KEY_TO_TENANT and API_KEY_TO_TENANT[key] != tenant_name:
+            if key in built and built[key] != tenant_name:
                 logger.warning(
                     "auth.api_keys: tenant %r reuses same key as %r; last-writer-wins",
-                    tenant_name, API_KEY_TO_TENANT[key],
+                    tenant_name, built[key],
                 )
-            API_KEY_TO_TENANT[key] = tenant_name.strip()
+            built[key] = tenant_name.strip()
+    return built
+
+
+def _register_api_keys(single_key: str, keys_dict: Optional[dict]) -> None:
+    """P3.2: 把配置里的 api_key/api_keys 规范化到 API_KEY_TO_TENANT。
+    - `auth.api_key: str`（旧配置）→ tenant "default"
+    - `auth.api_keys: {name: key}`（新配置）→ tenant name from dict key
+    两种可以共存；重复 key 后者覆盖前者并 log 一次警告。
+
+    校验全部通过后才就地替换，所以解析失败不会留下空 map。保持同一个 dict
+    对象（调用方与测试持有它的引用）。"""
+    built = _build_api_key_map(single_key, keys_dict)
+    API_KEY_TO_TENANT.clear()
+    API_KEY_TO_TENANT.update(built)
 
 
 def _lookup_tenant(actual_key: str) -> Optional[str]:
@@ -7381,13 +9100,275 @@ def _verify_lb_api_key(actual_key: str) -> bool:
     return False
 
 
+OPENAI_STYLE_PROVIDERS = ("copilot", "azure_openai")
+
+
+def _openai_order_from(preferred) -> tuple:
+    """把一份偏好折算成 OpenAI 风格入口的顺序。
+
+    与 store 的查找分开，因为同一个折算要回答两个问题：「现在的顺序是什么」和
+    「清掉这条规则后会变成什么」。在工作台那边重算一遍必然漂移，而漂移的那份
+    恰好出现在运维下决心前核对的确认框里。
+    """
+    order = [p for p in preferred if p in OPENAI_STYLE_PROVIDERS]
+    order += [p for p in OPENAI_STYLE_PROVIDERS if p not in order]
+    return tuple(order)
+
+
+def _openai_provider_order(model: str) -> tuple:
+    """OpenAI 风格入口的 provider 尝试顺序。
+
+    偏好是**重排而非筛除**：运维列出的 provider 提到前面，未列出的按默认顺序
+    （Copilot 优先 → Azure）接在后面，fallback 能力不丢。`databricks` 出现在
+    偏好里会被忽略 —— 它服务 /v1/messages，不服务这两个入口。
+    """
+    store = key_policy_store
+    return _openai_order_from(store.model_preference(model) if store is not None else ())
+
+
+def _messages_pools(allowed_providers=None) -> dict:
+    """Configured Anthropic Messages pools, filtered by the per-key allowlist.
+
+    Keyed by provider id so `_messages_provider_order` can rank them. A
+    provider that is configured but not allowed for this tenant is absent
+    rather than demoted — the allowlist is a filter, the order is a preference,
+    and conflating them would let a preference resurrect a blocked provider.
+    """
+    pools = {}
+    if proxy is not None:
+        pools['databricks'] = proxy
+        foundry = getattr(proxy, 'foundry', None)
+        if foundry is not None:
+            pools['azure_anthropic'] = foundry
+    if copilot_proxy is not None and getattr(copilot_proxy, 'messages_pool', None) is not None:
+        pools['copilot'] = copilot_proxy.messages_pool
+    if allowed_providers is None:
+        return pools
+    return {name: pool for name, pool in pools.items() if name in allowed_providers}
+
+
+# Providers whose upstream rejects the extra fields `_normalize_for_databricks`
+# strips. All three are verified, each by a live call on 2026-10-17: Databricks
+# by its documented schema, and both Foundry and Copilot by an actual
+# `400 invalid_request_error: context_management: Extra inputs are not
+# permitted`. Being Anthropic-native does not make an upstream a superset of
+# Databricks — that assumption cost me one wrong design decision already.
+_NORMALISING_MESSAGES_PROVIDERS = frozenset({'databricks', 'azure_anthropic', 'copilot'})
+
+
+def _messages_auth_headers(endpoint) -> dict:
+    """Auth + content headers for one Anthropic Messages endpoint.
+
+    Databricks takes a bearer token. Foundry takes `x-api-key`: it answers the
+    `api-key` header with 401 despite its own documentation listing it, which
+    is why the style is an explicit endpoint attribute and not inferred.
+    `anthropic-version` is sent only where configured — Databricks does not
+    require it and has never been sent one.
+    """
+    headers = {"Content-Type": "application/json"}
+    if getattr(endpoint, "auth_style", "bearer") == "x-api-key":
+        headers["x-api-key"] = endpoint.token
+    else:
+        headers["Authorization"] = f"Bearer {endpoint.token}"
+    version = getattr(endpoint, "anthropic_version", None)
+    if version:
+        headers["anthropic-version"] = version
+    return headers
+
+
+# Codes that mean «this provider has nothing that could serve the request»,
+# as opposed to «the upstream answered». Only the former justifies handing the
+# request to another provider. `endpoint_unavailable` is what
+# `LoadBalancer.unavailable()` actually raises when every circuit is open; it was
+# missing until 2026-12-28, so an open GHCP circuit never reached ADB.
+_PROVIDER_WIDE_UNAVAILABLE = frozenset({'lb_unavailable', 'endpoint_unavailable',
+                                        'unsupported_model', 'no_candidate'})
+
+
+def _messages_failover_allowed(exc: HTTPException) -> bool:
+    """May this failure be handed to the next Anthropic Messages provider?
+
+    Yes only when the provider could not serve the request **at all**: every
+    endpoint circuit-open, none configured, or none permitting the model. A
+    4xx the upstream derived from the request is an answer — the next provider
+    would reject it identically, so retrying turns one honest error into
+    three. A 5xx from a reached upstream leaves execution state unknown, which
+    is precisely what the no-replay invariant protects.
+
+    Failures after a streaming response is handed downstream are not visible
+    here at all: the generator owns the request by then. That is deliberate —
+    there is no safe way to switch provider once bytes may have been emitted.
+    """
+    if exc.status_code not in (404, 503):
+        return False
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    error = detail.get('error') if isinstance(detail.get('error'), dict) else {}
+    return str(error.get('code') or '') in _PROVIDER_WIDE_UNAVAILABLE
+
+
+async def _serve_messages_across_providers(body: dict, pools: dict, *, stream: bool,
+                                           request_id: Optional[str]):
+    """Try each Anthropic Messages provider in order until one serves it.
+
+    The model is respelled for every hop (`claude_model_identity.rewrite`),
+    because the same model is named three ways and asking Foundry for GHCP's
+    spelling returns 404 `DeploymentNotFound`.
+
+    Each provider gets its **own copy** of the payload. The Databricks pool
+    strips fields its upstream cannot accept; handing that reduced body to a
+    provider that does accept them would silently drop what the caller sent.
+    """
+    requested = body.get('model')
+    order = [p for p in _messages_provider_order(requested) if p in pools]
+    if not order:
+        order = [p for p in pools]
+    last = None
+    for index, provider in enumerate(order):
+        attempt = dict(body)
+        attempt['model'] = claude_identity.rewrite(requested, provider) if requested else requested
+        try:
+            return await pools[provider].proxy_request(attempt, stream=stream, request_id=request_id)
+        except HTTPException as exc:
+            last = exc
+            if index + 1 >= len(order) or not _messages_failover_allowed(exc):
+                raise
+            log_event({'kind': 'lb_messages_provider_failover', 'from_provider': provider,
+                       'to_provider': order[index + 1], 'upstream_status': exc.status_code,
+                       'forwarded_model': attempt['model']})
+    raise last if last is not None else HTTPException(
+        status_code=503, detail={'error': {'code': 'lb_unavailable',
+                                           'message': 'No Anthropic Messages provider is configured.'}})
+
+
+def _messages_provider_order(model: str) -> tuple:
+    """Provider order for the Anthropic Messages surface (`/v1/messages`).
+
+    Three providers serve Claude over this protocol — verified 2026-10-17, see
+    docs/reviews/2026-10-17-claude-three-paths/EVIDENCE.md. Operator default is
+    ADB → GHCP → Foundry; a per-model rule reorders it.
+
+    Same contract as the OpenAI-style order: a preference **reorders, it never
+    removes**, so unlisted providers keep the default order behind the listed
+    ones and fallback survives. `azure_openai` named in a preference is ignored
+    here because it speaks the Azure OpenAI shape and cannot serve this
+    surface — the mirror image of `databricks` being ignored over there.
+    """
+    store = key_policy_store
+    return _messages_order_from(store.model_preference(model) if store is not None else ())
+
+
+def _messages_order_from(preferred) -> tuple:
+    """同 `_openai_order_from`，Messages 面那一份折算。"""
+    order = [p for p in preferred if p in claude_identity.MESSAGES_PROVIDERS]
+    order += [p for p in claude_identity.DEFAULT_CLAUDE_ORDER if p not in order]
+    return tuple(order)
+
+
+def _pricing_for_model(model: str, provider: Optional[str] = None) -> Optional[dict]:
+    """Per-token list price for this model, or None when that口径 does not apply.
+
+    `MODEL_PRICING` holds Anthropic's and OpenAI's public per-token rates and
+    is matched by substring, so Foundry's `claude-opus-5-5` would otherwise hit
+    the `opus-5-5` key and be costed at Anthropic's list price. Foundry bills in
+    Claude Consumption Units through the Azure Marketplace, which is a different
+    unit entirely — that number would be confidently wrong, and CLAUDE.md
+    forbids mixing the two. Unknown stays unknown; the Dashboard already
+    renders that honestly, whereas a zero would roll up as «free».
+
+    Providers absent from this table keep their own path: Copilot is costed by
+    `copilot_pricing` against the official tier table, unchanged here.
+    """
+    if provider in _PROVIDERS_WITHOUT_LIST_PRICING:
+        return None
+    return get_model_pricing(model)
+
+
+# Billing relationships the public per-token table cannot express.
+_PROVIDERS_WITHOUT_LIST_PRICING = frozenset({'azure_anthropic'})
+
+
+def _model_routing_note() -> str:
+    """Operator-facing explanation returned by `/admin/model-routing`.
+
+    Extracted so its claims can be tested. The shipped note asserted that
+    «'databricks' in a preference only opens claude-* on the OpenAI-style entry
+    points», which the code never did: that gate is
+    `_model_pinned_to_openai_style_provider`, and it counts only copilot and
+    azure_openai. An operator following that sentence would have built a rule
+    that silently does nothing.
+    """
+    return (
+        "A preference reorders providers, it does not remove any, so fallback is kept. "
+        "Order is per protocol surface: /v1/messages is served by databricks, copilot and "
+        "azure_anthropic (default databricks -> copilot -> azure_anthropic), while "
+        "/v1/responses and /v1/chat/completions are served by copilot and azure_openai "
+        "(default copilot -> azure_openai). A provider named for a surface it cannot serve "
+        "is ignored on that surface. Naming copilot or azure_openai additionally opens a "
+        "claude-* model on the OpenAI-style entry points, which are rejected by default. "
+        "copilot_accounts subtracts accounts within the Copilot provider and does not "
+        "affect provider fallback; an empty selection means <not limited>. "
+        "A rule is matched by model identity, not by spelling: the same Claude model is "
+        "named three ways (databricks-claude-opus-5-5, claude-opus-5.5, claude-opus-5-5) "
+        "and one rule covers all of them, so writing one spelling replaces a rule stored "
+        "under another instead of shadowing it."
+    )
+
+
+def _model_pinned_to_openai_style_provider(model: str) -> bool:
+    """该模型是否被显式指到某个 OpenAI 风格 provider。"""
+    store = key_policy_store
+    if store is None:
+        return False
+    return any(p in OPENAI_STYLE_PROVIDERS for p in store.model_preference(model))
+
+
+def _decision_models() -> set:
+    endpoints = getattr(getattr(azure_proxy, "load_balancer", None), "endpoints", None) or []
+    return {m for ep in endpoints
+            for m in (getattr(ep, "decision_deployments", None) or {})}
+
+
+def _reject_decision_model_on_openai(model: str, api_type: str):
+    """判定模型不是生成式模型：在 chat/responses 上给出可操作的 400，而不是 404。
+
+    错误码沿用 GHCP 对「模型存在但入口不对」的 `unsupported_api_for_model`，
+    客户端已经按它分支，不需要再认一个新码。
+    """
+    if model in _decision_models():
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_api_for_model",
+            "message": (f"Model '{model}' is a decision model and is not accessible via the "
+                        f"{api_type} endpoint; use POST /v1/decision."),
+        }})
+
+
+def _reject_image_model_on_openai(model: str, api_type: str):
+    """图像模型在对话入口上的 400，与判定模型同一个错误码与形状。"""
+    if model in _image_models():
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_api_for_model",
+            "message": (f"Model '{model}' is an image model and is not accessible via the "
+                        f"{api_type} endpoint; use POST /v1/images/generations or /v1/images/edits."),
+        }})
+
+
 def _reject_anthropic_on_openai(model: str):
-    """claude-* 模型不应该走 OpenAI 风格端点；明确拒绝避免混淆"""
-    if "claude" in (model or "").lower():
+    """claude-* 默认不走 OpenAI 风格端点；逐模型显式指派后才放行。
+
+    放行是**按模型 opt-in**，不是整族开闸：只有当运维给这个具体模型配了指向
+    Copilot/Azure 的偏好时才允许。没配就保持与此前完全一致的 400，所以既有
+    客户端行为不变。
+
+    注意作用范围：Copilot 原生服务 claude 的 Responses/Chat 形状，所以这里能
+    放行；`/v1/messages` 仍然只走 Databricks —— 从 Copilot 提供 Anthropic
+    Messages 协议需要双向适配器（本仓库能解析 Anthropic SSE，但没有合成器）。
+    """
+    if "claude" in (model or "").lower() and not _model_pinned_to_openai_style_provider(model):
         raise HTTPException(
             status_code=400,
             detail={"error": {"message":
-                f"Anthropic model '{model}' must use /v1/messages (Databricks), not OpenAI-style endpoints"}},
+                f"Anthropic model '{model}' must use /v1/messages (Databricks), not OpenAI-style "
+                f"endpoints. Map it to a provider explicitly to serve it here."}},
         )
 
 
@@ -7419,22 +9400,53 @@ def _collect_model_catalog(azure=None, copilot=None, databricks=None) -> dict:
             for model in getattr(ep, "deployments", []) or []:
                 if model:
                     catalog.setdefault(str(model), ())
+            # 判定模型的入口是确定的（只有一个），所以与配置发现来的生成式条目不同，
+            # 这里**要**声明 —— 否则对话客户端会把它当成可聊天的模型去选。
+            for model in getattr(ep, "decision_deployments", None) or {}:
+                catalog[str(model)] = (DECISION_ENTRY_POINT,)
+            for model in getattr(ep, "image_deployments", None) or {}:
+                catalog[str(model)] = IMAGES_ENTRY_POINTS
 
     if copilot:
-        has_wildcard = False
+        wildcards = []
         for ep in getattr(getattr(copilot, "load_balancer", None), "endpoints", []):
-            models = getattr(ep, "models", []) or []
-            if models:
-                for model in models:
-                    if model:
-                        catalog.setdefault(str(model), ())
-            else:
-                has_wildcard = True
-        if has_wildcard:
-            catalog.update(OPENAI_COMPAT_DEFAULT_MODELS)
+            name = getattr(ep, "name", "")
+            policy = _copilot_account_policy(name)
+            if not _copilot_account_enabled(ep):
+                continue  # 目录要反映「现在真能用什么」，不是配置里写了什么
+            models = [str(m) for m in (getattr(ep, "models", []) or []) if m]
+            if not models:
+                # 通配端点：已发现的 capability 比静态核验表更准，优先用它；
+                # 从未发现过才回落静态表。
+                models = list(policy["capability"])
+                if not models:
+                    wildcards.append(ep)
+                    continue
+            for model in models:
+                # 过 supports() 而不是只问 allowed_models —— 它是所有候选判断的
+                # 唯一收口，per-model 的账户限定也在里面。少问一层会让目录宣传
+                # 一个路由时根本没有候选账户的模型。
+                if ep.supports(model):
+                    # 两个来源答的是两个问题，都要保留：**可用性**来自发现的
+                    # capability（快照比任何手写清单都准），**可用入口**来自核验表
+                    # —— 快照只存 id，没有入口信息。早先这里写死 `()`，于是账户
+                    # 一旦发现过 capability，核验过的入口就被整个丢掉：2026-10-26
+                    # 线上 `/v1/models` 的 `gpt-6.1-sol` 没有 `supported_endpoints`，
+                    # 而客户端正是靠它避开那个 400。核验表没覆盖的条目仍然不作断言。
+                    catalog.setdefault(model, OPENAI_COMPAT_DEFAULT_MODELS.get(model)
+                                       or COPILOT_IMAGE_MODELS.get(model, ()))
+        # 通配且从未发现过 capability：它实际能服务什么无从枚举，拿静态核验表
+        # 当上限，但仍逐个过 supports()，否则账户限定在目录里会失效。
+        for ep in wildcards:
+            for model, entry_points in OPENAI_COMPAT_DEFAULT_MODELS.items():
+                if ep.supports(model):
+                    catalog[model] = entry_points
 
     if databricks:
         catalog.update(DATABRICKS_CLAUDE_MODELS)
+        for ep in getattr(getattr(databricks, "load_balancer", None), "endpoints", []):
+            for model in getattr(ep, "unity_gateway_models", None) or []:
+                catalog[model] = (MESSAGES_ENTRY_POINT,)
 
     return catalog
 
@@ -7458,25 +9470,34 @@ def _openai_model_entry(model_id: str, endpoints=None) -> dict:
     return entry
 
 
-def _build_openai_models_payload() -> dict:
+def _build_openai_models_payload(client_version=None) -> dict:
     """Return a model catalog that satisfies both OpenAI-standard and codex-cli.
 
-    - ``data``  —— OpenAI 官方规范字段（Python/JS SDK 都读它）。给出完整 catalog。
-    - ``models`` —— codex-cli 0.145.0 私有必需字段。**必须存在**，否则报
-      "failed to decode models response: missing field `models`"。
-      codex-cli 对每个 entry 要求 slug/display_name/default_reasoning_level/
-      supported_reasoning_levels/shell_type/visibility/... 十几个必填字段（见
-      `codex debug models` 输出）。逐字段填是死胡同（下一个又缺别的），且我们
-      不知道每个模型的真实 reasoning tier —— 与其瞎填不如返空数组：codex-cli
-      拿到 `models: []` 认为"这个 provider 没主动声明 catalog"，回落到
-      config.toml 里 `model = "..."` 或 `-m` 指定的模型，功能不受影响。
+    - ``data``  —— OpenAI 官方规范字段（Python/JS SDK 都读它）。完整 catalog，
+      含 Databricks Claude；形状与早先完全一致。
+    - ``models`` —— Codex 私有字段，必须存在（否则旧版报 "missing field
+      `models`"）。早先固定返 `[]`，依赖 codex-cli 回落到 config.toml 的
+      `model`；Codex App 26.12（CLI 0.174）不再回落，模型选择器显示 0 个模型。
+      现在按 `codex_catalog` 的种子填充，规则三条：
+        1. 只列可路由的 slug（与 ``data`` 同一份 `_collect_model_catalog()`）；
+        2. 只在请求带 `client_version` 时填充 —— Codex 目录请求总带它；不带
+           的调用方保持旧的 `[]`，旧行为一字不改；
+        3. 低于条目 `minimal_client_version` 的客户端拿不到该条目，所以旧客户端
+           最多退化成旧的 `[]`，不会收到它解析不了的条目。
+      Claude 不进 ``models``：种子里没有 Claude 条目（OpenAI 风格入口默认拒
+      `claude-*`，套 GPT 的元数据也是错的），它们仍在 ``data`` 里、仍走
+      `/v1/messages`，不受这里影响。
     """
     catalog = _collect_model_catalog()
     entries = [_openai_model_entry(model_id, catalog[model_id]) for model_id in sorted(catalog)]
+    # 4. 运维可见性规则（`/admin/codex-models`）：隐藏种子条目，或以种子条目为
+    #    模板显示种子外的可路由模型。传入带入口的 catalog，让「仅 chat」被排除。
+    codex_models = (codex_catalog.build(catalog, client_version, _codex_visibility_rules())
+                    if client_version else [])
     return {
         "object": "list",
         "data": entries,
-        "models": [],
+        "models": codex_models,
     }
 
 
@@ -7501,32 +9522,6 @@ def _drop_nonpositive_token_limits(body: dict) -> list:
             body.pop(field_name, None)
             removed.append(field_name)
     return removed
-
-
-def _positive_int(value) -> Optional[int]:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        numeric = int(value)
-    except (TypeError, ValueError):
-        return None
-    return numeric if numeric > 0 else None
-
-
-def _chat_content_for_responses(content):
-    return chat_content(content)
-
-
-def _messages_to_responses_input(messages) -> list:
-    return messages_to_items(messages)
-
-
-def _has_tool_result(messages) -> bool:
-    return any(isinstance(message, dict) and message.get("role") == "tool" for message in messages or [])
-
-
-def _tools_to_responses_tools(tools) -> Optional[list]:
-    return tools_to_items(tools)
 
 
 def _responses_adapter_removed_sampling_fields(chat_body: dict) -> list:
@@ -7831,9 +9826,23 @@ async def _route_openai(body: dict, stream: bool, api_type: str, request_id: Opt
     避免 fallback 时被 Azure 抛误导性 404（Azure 没该 deployment 但显示 'No endpoint available'）"""
     model = body.get("model", "")
     _reject_anthropic_on_openai(model)
+    _reject_decision_model_on_openai(model, api_type)
+    _reject_image_model_on_openai(model, api_type)
 
     azure_supports = _azure_supports_model(model)
     copilot_can = copilot_proxy is not None and copilot_proxy.can_handle(model, api_type)
+
+    # per-key 渠道限制：**只做减法**。不新增候选、不改 Copilot 优先 → Azure
+    # fallback 的既有顺序，所以不触碰 CLAUDE.md 的路由不变量。
+    allowed = _allowed_providers(_CURRENT_TENANT.get())
+    if allowed != ALL_PROVIDERS:
+        could_serve = copilot_can or azure_supports
+        copilot_can = copilot_can and 'copilot' in allowed
+        azure_supports = azure_supports and 'azure_openai' in allowed
+        # 过滤前有人能服务、过滤后没有 → 是策略拒绝，不是容量问题。
+        if could_serve and not (copilot_can or azure_supports):
+            _reject_provider(allowed, model)
+
     rid = request_id or "-"
     copilot_status = _summarize_copilot_status(model, api_type)
 
@@ -7871,6 +9880,35 @@ async def _route_openai(body: dict, stream: bool, api_type: str, request_id: Opt
         raise HTTPException(status_code=404, detail={"error": {"message": msg}})
 
     copilot_failure: Optional[str] = None
+
+    # 尝试顺序由 per-model 偏好决定；默认仍是 Copilot 优先 → Azure fallback。
+    # 偏好只重排，不筛除，所以 fallback 能力保留。
+    order = _openai_provider_order(model)
+    if order[0] == "azure_openai" and azure_supports:
+        # Azure 优先：失败后仍可落到 Copilot（与默认方向对称）。
+        try:
+            return await azure_call(body, stream=stream)
+        except HTTPException as e:
+            retryable = (e.status_code >= 500 or (
+                e.status_code == 503 and isinstance(e.detail, dict)
+                and e.detail.get("error", {}).get("code") == "endpoint_unavailable"))
+            if not (retryable and copilot_can):
+                raise
+            azure_failure = f"Azure error {e.status_code}"
+            logger.info(f"[route][{rid}] Azure (preferred) failed for '{model}' "
+                        f"({e.status_code}), falling back to Copilot")
+            try:
+                if disconnect_checker is not None:
+                    return await copilot_call(body, stream=stream,
+                                              disconnect_checker=disconnect_checker,
+                                              request_id=request_id)
+                return await copilot_call(body, stream=stream, request_id=request_id)
+            except HTTPException as inner:
+                detail = inner.detail
+                if isinstance(detail, dict) and "error" in detail:
+                    detail["error"]["azure_attempt"] = azure_failure
+                raise HTTPException(status_code=inner.status_code, detail=detail,
+                                    headers=inner.headers) from inner
 
     # 1) 优先 Copilot
     if copilot_can:
@@ -7963,8 +10001,68 @@ async def _route_openai_chat(body: dict, stream: bool, request_id: Optional[str]
     )
 
 
+async def _route_responses_via_chat(body: dict, stream: bool, request_id: Optional[str] = None,
+                                   disconnect_checker=None):
+    """Responses 请求 → chat 路由 → Responses 响应。见 responses_chat_bridge 的模块说明。
+
+    走**完整的** `_route_openai(api_type='chat')`：账户策略、per-key allowlist、
+    per-model 优先序、Azure fallback、用量与计价全部沿用 chat 面，桥只负责形状。
+    上游在发出任何字节前失败时，`_route_openai` 抛出的 HTTPException 原样上抛（客户端
+    拿到真实状态码）；流开始之后的失败在桥里变成 `response.failed`。
+    """
+    rid = request_id or "-"
+    try:
+        chat_body, ctx = responses_chat_bridge.responses_to_chat(body)
+    except responses_chat_bridge.BridgeError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_for_bridged_model", "type": "invalid_request_error",
+            "message": f"{body.get('model')} is served on /v1/responses through a Chat Completions "
+                       f"bridge, which cannot represent this request: {e}"}}) from e
+    note_parameter_transforms({'other'})
+    if ctx.dropped_tools:
+        note_parameter_drops({'tools'})
+    logger.info(f"[Responses->Chat][{rid}] model={ctx.model} stream={stream} "
+                f"messages={len(chat_body.get('messages', []))} tools={len(chat_body.get('tools', []))} "
+                f"dropped_hosted_tools={ctx.dropped_tools or '-'} effort={chat_body.get('reasoning_effort', '-')}")
+    upstream = await _route_openai(chat_body, stream, "chat", request_id=request_id,
+                                   disconnect_checker=disconnect_checker)
+    passthrough = {k: v for k, v in getattr(upstream, "headers", {}).items()
+                   if k.lower() in ("x-request-id", "openai-request-id", "x-should-retry")}
+    headers = {**passthrough, "X-LB-Protocol-Bridge": "responses-to-chat"}
+    if not stream:
+        if not isinstance(upstream, JSONResponse):
+            raise HTTPException(status_code=502, detail={"error": {
+                "code": "invalid_upstream_response", "message": "Bridge expected a JSON chat completion"}})
+        chat_json = json.loads(upstream.body.decode("utf-8"))
+        return JSONResponse(responses_chat_bridge.chat_json_to_response(chat_json, ctx),
+                            status_code=upstream.status_code, headers=headers)
+    if not isinstance(upstream, StreamingResponse):
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "invalid_upstream_response", "message": "Bridge expected a chat SSE stream"}})
+    source = upstream.body_iterator
+
+    async def raw():
+        async for chunk in source:
+            yield chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+
+    async def release_upstream():
+        # 必须在生成器之外持有 source：一个从未启动的 async generator 被 aclose 时
+        # 不会执行它的 finally，客户端在第一帧之前断开就会漏掉上游 lease。
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            await _finish_cleanup(close())
+    return _LifecycleStreamingResponse(
+        _LifecycleAsyncIterator(responses_chat_bridge.chat_sse_to_responses_sse(raw(), ctx), release_upstream),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no",
+                 **headers})
+
+
 async def _route_openai_responses(body: dict, stream: bool, request_id: Optional[str] = None,
                                   disconnect_checker=None):
+    if responses_chat_bridge.should_bridge(body.get("model"), enabled=RESPONSES_CHAT_BRIDGE_MODELS):
+        return await _route_responses_via_chat(body, stream, request_id=request_id,
+                                               disconnect_checker=disconnect_checker)
     removed_sampling_fields = _strip_unsupported_responses_sampling_fields(body)
     note_parameter_drops(removed_sampling_fields)
     if removed_sampling_fields:
@@ -7978,10 +10076,65 @@ async def _route_openai_responses(body: dict, stream: bool, request_id: Optional
                 "removed_params": removed_sampling_fields,
             },
         )
+    # 选择器档位来自模板，可能超出模型实测可用范围（grok-4.7 不认 ultra）：降到
+    # 最近可用档而不是让上游 400。只作用于 effort_compat 名单内的模型。
+    clamped = clamp_responses_effort(body)
+    if clamped:
+        note_parameter_transforms({'reasoning_effort'})
+        logger.info(f"[Responses][{request_id or '-'}] reasoning.effort {clamped[0]} -> {clamped[1]} "
+                    f"for model={body.get('model')} (outside verified levels)")
+    if codex_request_compat.needs_compat(body.get("model")):
+        return await _route_responses_compat(body, stream, request_id=request_id,
+                                             disconnect_checker=disconnect_checker)
     return await _route_openai(
         body, stream, "responses", request_id=request_id,
         disconnect_checker=disconnect_checker,
     )
+
+
+async def _route_responses_compat(body: dict, stream: bool, request_id: Optional[str] = None,
+                                  disconnect_checker=None):
+    """原生 Responses，但先把 Codex App 的 OpenAI 专属扩展降成普通 function 工具。
+
+    2026-12-18 实测 grok-4.7 对 additional_tools / namespace / custom 工具 / agent_message /
+    无工具的 tool_choice 每一项都回 400。返回的函数调用按请求自己的工具表还原，App 才认得。
+    """
+    try:
+        normalized, ctx = codex_request_compat.normalize(body)
+    except codex_request_compat.CompatError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unsupported_for_model", "type": "invalid_request_error",
+            "message": f"{body.get('model')} does not support this request shape: {e}"}}) from e
+    if normalized != body:
+        note_parameter_transforms({'tools'})
+    if ctx.dropped_tools:
+        note_parameter_drops({'tools'})
+    logger.info(f"[Responses compat][{request_id or '-'}] model={body.get('model')} "
+                f"tools={len(normalized.get('tools') or [])} dropped_hosted_tools={ctx.dropped_tools or '-'}")
+    upstream = await _route_openai(normalized, stream, "responses", request_id=request_id,
+                                   disconnect_checker=disconnect_checker)
+    if not codex_request_compat.needs_restore(ctx):
+        return upstream
+    if isinstance(upstream, JSONResponse):
+        payload = codex_request_compat.restore_response(json.loads(upstream.body.decode("utf-8")), ctx)
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "content-type")}
+        return JSONResponse(payload, status_code=upstream.status_code, headers=headers)
+    if isinstance(upstream, StreamingResponse):
+        source = upstream.body_iterator
+
+        async def raw():
+            async for chunk in source:
+                yield chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+
+        async def release_upstream():
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await _finish_cleanup(close())
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "content-type")}
+        return _LifecycleStreamingResponse(
+            _LifecycleAsyncIterator(codex_request_compat.restore_responses_sse(raw(), ctx), release_upstream),
+            status_code=upstream.status_code, media_type="text/event-stream", headers=headers)
+    return upstream
 
 
 def _verify_optional_models_auth(request: Request, x_api_key: Optional[str] = None):
@@ -8041,7 +10194,8 @@ async def openai_models(request: Request, x_api_key: Optional[str] = Header(None
     if not (azure_proxy or copilot_proxy or proxy):
         raise HTTPException(status_code=404, detail={"error": {"message": "No provider (Databricks / Azure / Copilot) configured"}})
     _verify_optional_models_auth(request, x_api_key)
-    return JSONResponse(content=_build_openai_models_payload())
+    return JSONResponse(content=_build_openai_models_payload(
+        client_version=request.query_params.get("client_version")))
 
 
 @app.get("/models/{model_id}")
@@ -8103,6 +10257,7 @@ async def responses(request: Request, x_api_key: Optional[str] = Header(None, al
         raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
     request.state.tenant = _lookup_tenant(actual_key) or "default"  # P3.2
     _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
     set_parameter_policy(request.headers.get('x-lb-strict-parameters'), image_trim=request.headers.get('x-lb-image-trim'))
 
     body_bytes = await _read_bounded_request_body(request)
@@ -8128,6 +10283,143 @@ async def responses(request: Request, x_api_key: Optional[str] = Header(None, al
     )
 
 
+@app.post("/v1/decision")
+async def decision(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """Microsoft Decision 透传：请求与响应都是上游原样形状，只把 base URL 换成网关。"""
+    request_id = (safe_id(request.headers.get("x-request-id")) or f"req_{uuid.uuid4().hex[:8]}")
+    request.state.request_id = request_id
+    # 先鉴权再报配置：未鉴权的调用方不该探得出网关配了哪些 provider。
+    actual_key = _extract_api_key(request, x_api_key)
+    if not _verify_lb_api_key(actual_key):
+        logger.warning(f"[Decision][{request_id}] auth failed auth_headers={_request_auth_header_names(request)}")
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
+    if not azure_proxy:
+        raise HTTPException(status_code=404, detail={"error": {"message": "No Azure provider configured"}})
+    request.state.tenant = _lookup_tenant(actual_key) or "default"
+    _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
+
+    body_bytes = await _read_bounded_request_body(request)
+    if len(body_bytes) > MAX_RAW_REQUEST_SIZE:
+        raise HTTPException(status_code=413, detail={"error": {"type": "request_too_large",
+            "message": f"Request exceeds LB raw limit ({MAX_RAW_REQUEST_SIZE/1024/1024:.0f}MB)"}})
+    try:
+        body = json.loads(body_bytes)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail={"error": {"message": f"Invalid JSON body: {e}"}})
+    problem = decision_request_error(body)
+    if problem:
+        raise HTTPException(status_code=400, detail={"error": {"code": "invalid_request", "message": problem}})
+    model = body["model"]
+    note_request_context(model, stream=False, body_size=len(body_bytes))
+    _log_openai_request(request_id, "/v1/decision", request, body, len(body_bytes), False)
+    if model not in _decision_models():
+        raise HTTPException(status_code=404, detail={"error": {
+            "code": "model_not_found", "message": f"No decision deployment for model '{model}'"}})
+    allowed = _allowed_providers(request.state.tenant)
+    if "azure_openai" not in allowed:
+        _reject_provider(allowed, model)
+    return await azure_proxy.proxy_decision(body)
+
+
+async def _route_images(request: "ImageRequest", operation: str, request_id: Optional[str] = None):
+    """图像入口的路由：与 `_route_openai` 同一套 provider 规则的非流式子集。
+
+    顺序取 per-model 偏好（默认 Copilot 优先 → Azure），只重排不筛除；per-key
+    allowlist 只做减法。Copilot 只有在**明确未支持该模型**或**全部不可用**时才
+    交给 Azure，执行状态不明的失败不换 provider 重放。
+    """
+    model = request.model
+    copilot_can = copilot_proxy is not None and copilot_proxy.can_handle(model, "images")
+    azure_can = (azure_proxy is not None
+                 and azure_proxy.load_balancer.select_endpoint_for_model(model, api_type="images") is not None)
+    allowed = _allowed_providers(_CURRENT_TENANT.get())
+    if allowed != ALL_PROVIDERS:
+        could_serve = copilot_can or azure_can
+        copilot_can = copilot_can and "copilot" in allowed
+        azure_can = azure_can and "azure_openai" in allowed
+        if could_serve and not (copilot_can or azure_can):
+            _reject_provider(allowed, model)
+    logger.info(f"[route][{request_id or '-'}] api_type=images op={operation} model={model} "
+                f"copilot_can={copilot_can} azure_supports={azure_can}")
+    if not (copilot_can or azure_can):
+        if copilot_proxy and copilot_proxy.supports_model(model, "images"):
+            raise copilot_proxy.load_balancer.unavailable(
+                [ep for ep in copilot_proxy.load_balancer.endpoints if ep.supports(model, "images")],
+                model=model, api_type="images", payload=request.fields)
+        raise HTTPException(status_code=404, detail={"error": {
+            "code": "model_not_found", "message": f"No image route for model '{model}'"}})
+
+    async def copilot_call():
+        return await copilot_proxy.proxy_images(request, operation, request_id=request_id)
+
+    async def azure_call():
+        return await azure_proxy.proxy_images(request, operation)
+
+    order = [p for p in _openai_provider_order(model)
+             if (p == "copilot" and copilot_can) or (p == "azure_openai" and azure_can)]
+    calls = {"copilot": copilot_call, "azure_openai": azure_call}
+    for index, provider in enumerate(order):
+        last = index == len(order) - 1
+        try:
+            return await calls[provider]()
+        except _UnsupportedModelError as e:
+            if last:
+                raise HTTPException(status_code=404, detail={"error": {
+                    "code": "unsupported_model", "provider": provider, "model": model,
+                    "message": f"Upstream rejected image model '{model}': {e}"}}) from e
+        except HTTPException as e:
+            unavailable = (e.status_code == 503 and isinstance(e.detail, dict)
+                           and e.detail.get("error", {}).get("code") == "endpoint_unavailable")
+            if last or not unavailable:
+                raise
+        logger.info(f"[route][{request_id or '-'}] {provider} could not serve image model '{model}', trying next")
+    raise HTTPException(status_code=404, detail={"error": {"message": f"No image route for model '{model}'"}})
+
+
+async def _images_entry(request: Request, x_api_key: Optional[str], operation: str):
+    request_id = (safe_id(request.headers.get("x-request-id")) or f"req_{uuid.uuid4().hex[:8]}")
+    request.state.request_id = request_id
+    actual_key = _extract_api_key(request, x_api_key)
+    if not _verify_lb_api_key(actual_key):
+        logger.warning(f"[Images][{request_id}] auth failed auth_headers={_request_auth_header_names(request)}")
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
+    request.state.tenant = _lookup_tenant(actual_key) or "default"
+    _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
+
+    body_bytes = await _read_bounded_request_body(request)
+    if len(body_bytes) > MAX_RAW_REQUEST_SIZE:
+        raise HTTPException(status_code=413, detail={"error": {"type": "request_too_large",
+            "message": f"Request exceeds LB raw limit ({MAX_RAW_REQUEST_SIZE/1024/1024:.0f}MB)"}})
+    content_type = request.headers.get("content-type", "")
+    if content_type.lower().startswith("multipart/form-data"):
+        image_request = ImageRequest.from_multipart(body_bytes, content_type)
+    else:
+        try:
+            parsed = json.loads(body_bytes)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail={"error": {"message": f"Invalid JSON body: {e}"}})
+        image_request = ImageRequest.from_json(parsed)
+    note_request_context(image_request.model, stream=False, body_size=len(body_bytes))
+    log_event({'kind': 'lb_request_received', 'request_id': request_id,
+               'route': f"/v1/images/{operation}", 'body_size_bytes': len(body_bytes),
+               'stream': False, **image_request.log_view()})
+    return await _route_images(image_request, operation, request_id=request_id)
+
+
+@app.post("/v1/images/generations")
+async def images_generations(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """OpenAI Images 生成：JSON 请求体，原样透传，只改写 model。"""
+    return await _images_entry(request, x_api_key, "generations")
+
+
+@app.post("/v1/images/edits")
+async def images_edits(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """OpenAI Images 编辑：multipart（官方 SDK 形状）或 JSON（`images: [{image_url}]`）。"""
+    return await _images_entry(request, x_api_key, "edits")
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
     # Honour inbound request id when the upstream proxy / ingress already
@@ -8149,6 +10441,7 @@ async def chat_completions(request: Request, x_api_key: Optional[str] = Header(N
         raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
     request.state.tenant = _lookup_tenant(actual_key) or "default"  # P3.2
     _CURRENT_TENANT.set(request.state.tenant)
+    _note_tenant_request(request.state.tenant)
     set_parameter_policy(request.headers.get('x-lb-strict-parameters'), image_trim=request.headers.get('x-lb-image-trim'))
 
     body_bytes = await _read_bounded_request_body(request)
@@ -8401,6 +10694,30 @@ async def metrics(schema: str = 'lb-metrics-v2'):
              _labeled_counter_samples("copilot_session_affinity_total", "outcome",
                                       copilot_proxy.session_affinity_events,
                                       _SESSION_AFFINITY_OUTCOMES))
+        identity_stats = getattr(copilot_proxy, 'responses_item_identity_stats', {})
+        for field_name, help_text in (
+            ('requests', 'Native Responses requests selected for identity compatibility'),
+            ('drift_items', 'Message items with changed upstream IDs, counted once per item'),
+            ('rewritten_frames', 'SSE frames rewritten by message identity compatibility'),
+            ('rewritten_requests', 'Requests with at least one rewritten identity frame'),
+            ('unsupported_requests', 'Requests containing identities without a safe binding'),
+        ):
+            name = f'copilot_response_identity_{field_name}_total'
+            emit(name, help_text, 'counter', [
+                f'{name}{{mode="{mode}"}} {identity_stats.get(mode, {}).get(field_name, 0)}'
+                for mode in ('observe', 'stabilize')])
+        name = 'copilot_response_identity_failures_total'
+        emit(name, 'Requests with identity compatibility errors; no inference replay', 'counter', [
+            f'{name}{{mode="{mode}",reason="{reason}"}} {identity_stats.get(mode, {}).get(reason, 0)}'
+            for mode in ('observe', 'stabilize')
+            for reason in ('identity_conflict', 'identity_mapping_limit', 'identity_transform_error')])
+        name = 'copilot_response_identity_mapping_bytes'
+        emit(name, 'Current cached identity string bytes; excludes Python object overhead', 'gauge', [
+            f'{name} {getattr(copilot_proxy, "responses_item_identity_mapping_bytes", 0)}'])
+        name = 'copilot_response_identity_peak_mapping_bytes'
+        emit(name, 'Largest per-attempt cached identity string bytes from finished attempts', 'gauge', [
+            f'{name}{{mode="{mode}"}} {identity_stats.get(mode, {}).get("peak_mapping_bytes", 0)}'
+            for mode in ('observe', 'stabilize')])
         emit("copilot_opaque_state_recovery_total",
              "Bounded opaque-state recovery ladder outcomes (succeeded counts only after a "
              "valid terminal event)",
@@ -8471,6 +10788,42 @@ async def metrics(schema: str = 'lb-metrics-v2'):
              "Times the pump task hit a full internal queue before put; useful for tuning maxsize.",
              "counter",
              [f"copilot_stream_pump_queue_full_events_total {copilot_proxy.stream_pump_queue_full_events_total}"])
+        # Connection lifecycle. 2026-10-17: one pooled h2 connection served ~340
+        # streams, then refused every new one for nine minutes while httpcore
+        # happily kept reusing it — GitHub sent no GOAWAY, so nothing in the
+        # stack had a reason to retire it. These two make that state legible:
+        # the watermark rises toward the ceiling, then retirements fire.
+        emit("copilot_h2_connections_retired_total",
+             "Pooled HTTP/2 connections taken out of service, by reason. "
+             "refused_stream = the server refused a new stream on it (RFC 7540 code 7); "
+             "prefirst_content_stall = it accepted a stream then went silent; "
+             "stream_id_cap = proactive rotation before the server's own ceiling. "
+             "Retirement is graceful: in-flight streams drain, new ones get a fresh connection.",
+             "counter",
+             [f'copilot_h2_connections_retired_total{{reason={json.dumps(reason, ensure_ascii=True)}}} {count}'
+              for reason, count in sorted(getattr(copilot_proxy, 'h2_connections_retired_total', {}).items())])
+        # No sample when there is no pooled h2 connection to measure: emitting 0
+        # would make "no connection" and "a brand new connection" the same point.
+        h2_watermark = _h2_stream_id_watermark(copilot_proxy.client)
+        emit("copilot_h2_stream_id_watermark",
+             "Highest outbound HTTP/2 stream id on any pooled Copilot connection. "
+             "Climbs by 2 per request on a reused connection; production met the "
+             "server's refusal ceiling below 683. Drops when a connection is retired.",
+             "gauge",
+             [] if h2_watermark is None else [f"copilot_h2_stream_id_watermark {h2_watermark}"])
+        drain = h2_graceful_drain.stats()
+        emit("h2_graceful_goaway_total",
+             "NO_ERROR GOAWAYs received; the connection drained instead of aborting in-flight streams",
+             "counter", [f"h2_graceful_goaway_total {drain['graceful_goaway_total']}"])
+        emit("h2_drained_streams_total",
+             "Streams at or below last_stream_id that finished after a graceful GOAWAY",
+             "counter", [f"h2_drained_streams_total {drain['drained_streams_total']}"])
+        emit("h2_rerouted_streams_total",
+             "Streams above last_stream_id handed back to the pool (provably unprocessed, RFC 7540 §6.8)",
+             "counter", [f"h2_rerouted_streams_total {drain['rerouted_streams_total']}"])
+        emit("h2_drain_interrupted_total",
+             "Drains where the socket failed before in-flight streams finished",
+             "counter", [f"h2_drain_interrupted_total {drain['drain_interrupted_total']}"])
         # HTTP/2 三态状态：requested / enabled / negotiated
         emit("copilot_http2_requested",
              "1 if COPILOT_HTTP2=true was set at startup",
@@ -8558,19 +10911,59 @@ async def metrics(schema: str = 'lb-metrics-v2'):
         emit("azure_openai_html_soft_cooldown_remaining_seconds",
              "Remaining seconds before Azure endpoint exits HTML soft cooldown", "gauge", az_cd_rem)
 
-    for provider, instance in (("copilot", copilot_proxy), ("azure_openai", azure_proxy), ("databricks", proxy)):
+    # Foundry Claude（Anthropic Messages 面）。与 azure_openai 分开导出：同一个 Azure
+    # 资源的两个面，协议、鉴权、模型 id、计费单位都不同，合并会让告警指向错的那一面。
+    # 2026-10-17 发布时它已进入 /v1/messages 候选集却没有任何指标 —— 一旦 ADB 与 GHCP
+    # 同时不可用，真正在服务的就是唯一看不见的那个。
+    foundry_proxy = getattr(proxy, "foundry", None)
+    if foundry_proxy is not None:
+        fdy_circuit, fdy_active, fdy_req, fdy_err, fdy_in, fdy_out = [], [], [], [], [], []
+        for ep in foundry_proxy.load_balancer.endpoints:
+            lbl = f'endpoint="{ep.name}"'
+            fdy_circuit.append(f'azure_anthropic_endpoint_circuit_open{{{lbl}}} {1 if ep.circuit_open else 0}')
+            fdy_active.append(f'azure_anthropic_endpoint_active_requests{{{lbl}}} {ep.active_requests}')
+            fdy_req.append(f'azure_anthropic_endpoint_requests_total{{{lbl}}} {ep.total_requests}')
+            fdy_err.append(f'azure_anthropic_endpoint_errors_total{{{lbl}}} {ep.total_errors}')
+            fdy_in.append(f'azure_anthropic_endpoint_input_tokens_total{{{lbl}}} {ep.total_input_tokens}')
+            fdy_out.append(f'azure_anthropic_endpoint_output_tokens_total{{{lbl}}} {ep.total_output_tokens}')
+        emit("azure_anthropic_endpoint_circuit_open",
+             "1 if Foundry Claude endpoint circuit open", "gauge", fdy_circuit)
+        emit("azure_anthropic_endpoint_active_requests", "In-flight requests", "gauge", fdy_active)
+        emit("azure_anthropic_endpoint_requests_total", "Total requests", "counter", fdy_req)
+        emit("azure_anthropic_endpoint_errors_total", "Total errors", "counter", fdy_err)
+        emit("azure_anthropic_endpoint_input_tokens_total",
+             "Cumulative input tokens; Foundry bills in CCU so this is not a cost basis",
+             "counter", fdy_in)
+        emit("azure_anthropic_endpoint_output_tokens_total",
+             "Cumulative output tokens; Foundry bills in CCU so this is not a cost basis",
+             "counter", fdy_out)
+
+    for provider, instance in (("copilot", copilot_proxy), ("azure_openai", azure_proxy),
+                               ("databricks", proxy), ("azure_anthropic", foundry_proxy)):
         if not instance:
             continue
         for field_name, kind in (("consecutive_errors", "gauge"), ("usage_record_errors", "counter"), ("cancelled_requests", "counter"),
                                  ("neutral_requests", "counter"), ("completed_requests", "counter"),
                                  ("rejected_requests", "counter"), ("half_open_in_flight", "gauge"),
-                                 ("retry_after_seconds", "gauge")):
+                                 ("retry_after_seconds", "gauge"),
+                                 # Recovery needs a suitable business request to
+                                 # arrive. «Cooldown ended N seconds ago and
+                                 # nobody has tried» is the number that was
+                                 # missing when a 2026-10-16 GHCP circuit sat
+                                 # open for nine minutes.
+                                 ("cooldown_elapsed_seconds", "gauge"),
+                                 ("trial_in_flight_age_seconds", "gauge")):
             metric = f"{provider}_endpoint_{field_name}" + ("_total" if kind == "counter" else "")
             samples = []
             for ep in instance.load_balancer.endpoints:
                 label = json.dumps(ep.name, ensure_ascii=True)
-                value = int(instance.load_balancer.resilience_stats(ep)[field_name])
-                samples.append(f'{metric}{{endpoint={label}}} {value}')
+                stat = instance.load_balancer.resilience_stats(ep)[field_name]
+                # None means "no trial in flight", which is not zero seconds.
+                # Emitting 0 for it would make «nothing running» and «just
+                # started» the same sample.
+                if stat is None:
+                    continue
+                samples.append(f'{metric}{{endpoint={label}}} {int(stat)}')
             emit(metric, "Local admission/accounting state; not a synthetic upstream health probe", kind, samples)
 
     # Latency histogram (p50/p95/p99 per provider+api_type)
@@ -8697,9 +11090,1488 @@ async def admin_copilot_reload(request: Request, x_api_key: Optional[str] = Head
     return {"endpoints": results}
 
 
+async def _validate_credential(provider: str, account: str, secret: str, meta: dict) -> dict:
+    """向上游证明凭据可用。失败就返回失败，不入库。
+
+    三个 provider 都用最便宜的只读调用，不发推理请求：Databricks 列 serving
+    endpoints、Foundry 用 v1 的 OpenAI 兼容模型清单、Copilot 换会话 token。
+    """
+    if provider == "copilot":
+        headers = {"Authorization": f"Bearer {secret}", "Accept": "application/json",
+                   "User-Agent": COPILOT_HEADERS["User-Agent"],
+                   "Editor-Version": COPILOT_HEADERS["Editor-Version"],
+                   "Editor-Plugin-Version": COPILOT_HEADERS["Editor-Plugin-Version"]}
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            exchange = await client.get(COPILOT_TOKEN_URL, headers=headers)
+            if exchange.status_code != 200:
+                # GitHub 对缺少 editor 头部的请求回 403 "approved clients"，
+                # 上面已带齐，所以这里的失败是凭据本身的问题。
+                return {"ok": False, "status": exchange.status_code,
+                        "reason": "token_exchange_rejected"}
+            data = decode_json_response(exchange) or {}
+            base = (data.get("endpoints") or {}).get("api") or COPILOT_DEFAULT_BASE_URL
+            models_response = await client.get(
+                base.rstrip("/") + "/models",
+                headers={"Authorization": f"Bearer {data.get('token', '')}",
+                         "Accept": "application/json",
+                         "Editor-Version": COPILOT_HEADERS["Editor-Version"],
+                         "Copilot-Integration-Id": COPILOT_HEADERS["Copilot-Integration-Id"]})
+        models = []
+        if models_response.status_code == 200:
+            payload = decode_json_response(models_response) or {}
+            models = _copilot_capability_models(payload)
+        return {"ok": True, "sku": data.get("sku"), "chat_enabled": data.get("chat_enabled"),
+                "models": models, "model_count": len(models)}
+
+    if provider == "databricks":
+        api_base = str(meta.get("api_base") or "").rstrip("/")
+        if not api_base:
+            return {"ok": False, "reason": "api_base_required"}
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            response = await client.get(api_base, headers={"Authorization": f"Bearer {secret}"})
+        return ({"ok": True, "status": response.status_code} if response.status_code == 200
+                else {"ok": False, "status": response.status_code, "reason": "rejected_by_workspace"})
+
+    api_base = str(meta.get("api_base") or "").rstrip("/")
+    if not api_base:
+        return {"ok": False, "reason": "api_base_required"}
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        response = await client.get(f"{api_base}/openai/v1/models", headers={"api-key": secret})
+    if response.status_code != 200:
+        return {"ok": False, "status": response.status_code, "reason": "rejected_by_resource"}
+    payload = decode_json_response(response) or {}
+    models = sorted({str(item.get("id")) for item in (payload.get("data") or [])
+                     if isinstance(item, dict) and item.get("id")})
+    return {"ok": True, "models": models, "model_count": len(models)}
+
+
+def _credential_store_or_503():
+    if credential_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_store_unavailable",
+            "message": "Credential storage is not configured."}})
+    if not credential_store.sealing_available:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_key_missing",
+            "message": ("LB_CREDENTIAL_KEY is not configured. Credentials are only stored "
+                        "sealed, so entry is disabled rather than writing plaintext.")}})
+    return credential_store
+
+
+def _config_declared_accounts(provider: str) -> set:
+    proxies = {"databricks": proxy, "azure_openai": azure_proxy, "copilot": copilot_proxy}
+    target = proxies.get(provider)
+    endpoints = getattr(getattr(target, "load_balancer", None), "endpoints", []) if target else []
+    return {getattr(ep, "name", "") for ep in endpoints} - set(CREDENTIAL_SOURCED_ACCOUNTS.get(provider, ()))
+
+
+@app.get("/admin/credentials")
+async def admin_credentials(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：已录入凭据的**身份**与校验结果。绝不返回明文或密文。"""
+    _require_admin_access(request, x_api_key)
+    if credential_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_store_unavailable", "message": "Credential storage is not configured."}})
+    active = {p: sorted(CREDENTIAL_SOURCED_ACCOUNTS.get(p, ())) for p in PROVIDER_IDS}
+    return {
+        "credentials": [{**item, "active": item["account"] in active.get(item["provider"], [])}
+                        for item in credential_store.listing()],
+        "providers": list(PROVIDER_IDS),
+        "store": credential_store.status(),
+        "note": ("Identity and validation result only; neither plaintext nor ciphertext is "
+                 "returned. A newly entered credential becomes active on the next rolling "
+                 "restart — endpoints are built at startup by design."),
+    }
+
+
+@app.put("/admin/credentials/{provider}/{account}")
+async def admin_put_credential(provider: str, account: str, request: Request,
+                               x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：录入凭据。先向上游校验，通过才封装入库。"""
+    _require_admin_access(request, x_api_key)
+    store = _credential_store_or_503()
+    if provider not in PROVIDER_IDS:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "unknown_provider", "message": f"Unknown provider '{provider}'"}})
+    if account in _config_declared_accounts(provider):
+        # 静默遮蔽配置里的端点会让人无法判断某个请求用的是哪份凭据。
+        raise HTTPException(status_code=409, detail={"error": {
+            "code": "account_declared_in_config",
+            "message": (f"'{account}' is already declared for {provider} in config; rename it or "
+                        f"remove the config entry instead of shadowing it.")}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    payload = payload or {}
+    secret = payload.get("secret")
+    meta = {k: v for k, v in (payload.get("meta") or {}).items()
+            if k in ("api_base", "deployments", "weight")}
+    if not isinstance(secret, str) or not secret.strip():
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "secret_required", "message": "Provide the credential as 'secret'"}})
+    try:
+        validation = await _validate_credential(provider, account, secret, meta)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "validation_unreachable", "message": f"{type(e).__name__}"}})
+    if not validation.get("ok"):
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "credential_rejected_upstream",
+            "message": "Upstream did not accept this credential; nothing was stored.",
+            "validation": validation}})
+    try:
+        stored = await store.put(provider, account, secret, meta, validation=validation)
+    except (ValueError, CredentialKeyError) as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_credential", "message": str(e)}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_write_failed", "message": f"{type(e).__name__}"}})
+    # Copilot 的校验顺带带回模型清单，直接喂给账户 capability。
+    if provider == "copilot" and key_policy_store is not None and validation.get("models"):
+        try:
+            await key_policy_store.set_account_capability(account, validation["models"])
+        except Exception as e:
+            logger.warning("credentials: capability write failed for %s: %s", account, type(e).__name__)
+    return {"credential": stored, "validation": validation, "store": store.status(),
+            "activation": "next rolling restart"}
+
+
+@app.delete("/admin/credentials/{provider}/{account}")
+async def admin_delete_credential(provider: str, account: str, request: Request,
+                                  x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：删除已录入凭据（已生效的端点要到下次重启才消失）。"""
+    _require_admin_access(request, x_api_key)
+    store = _credential_store_or_503()
+    try:
+        await store.delete(provider, account)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_write_failed", "message": f"{type(e).__name__}"}})
+    return {"provider": provider, "account": account, "deleted": True,
+            "store": store.status(), "activation": "next rolling restart"}
+
+
+@app.post("/admin/credentials/{provider}/{account}/validate")
+async def admin_validate_credential(provider: str, account: str, request: Request,
+                                    x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：对已存凭据重新校验（会调一次上游）。"""
+    _require_admin_access(request, x_api_key)
+    store = _credential_store_or_503()
+    secret = store.resolve(provider, account)
+    if secret is None:
+        raise HTTPException(status_code=404, detail={"error": {
+            "code": "credential_unavailable",
+            "message": f"No openable credential stored for {provider}/{account}"}})
+    entry = store.listing_for(provider, account)
+    try:
+        validation = await _validate_credential(provider, account, secret, entry.get("meta") or {})
+    except Exception as e:
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "validation_unreachable", "message": f"{type(e).__name__}"}})
+    try:
+        updated = await store.note_validation(provider, account, validation)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_write_failed", "message": f"{type(e).__name__}"}})
+    return {"credential": updated, "validation": validation}
+
+
+@app.post("/admin/credentials/copilot/device/start")
+async def admin_device_start(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：启动 GitHub device flow。device_code 只留在进程内。"""
+    _require_admin_access(request, x_api_key)
+    _credential_store_or_503()
+    DEVICE_FLOWS.prune()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.post(
+            COPILOT_DEVICE_CODE_URL, headers={"Accept": "application/json"},
+            json={"client_id": COPILOT_CLIENT_ID, "scope": "read:user"})
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "device_flow_start_failed", "message": f"GitHub returned {response.status_code}"}})
+    payload = decode_json_response(response) or {}
+    if not payload.get("device_code"):
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "device_flow_start_failed", "message": "No device code returned"}})
+    handle = DEVICE_FLOWS.start(payload)
+    return {**DEVICE_FLOWS.view(handle),
+            "note": "Authorise in the browser, then poll. The device code never leaves the gateway."}
+
+
+@app.post("/admin/credentials/copilot/device/poll")
+async def admin_device_poll(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：轮询一次 device flow；成功则校验后封装入库。"""
+    _require_admin_access(request, x_api_key)
+    store = _credential_store_or_503()
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    payload = payload or {}
+    handle = payload.get("handle")
+    account = (payload.get("account") or "").strip()
+    if not handle or not account:
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": "Provide 'handle' and the 'account' name to store it under"}})
+    if account in _config_declared_accounts("copilot"):
+        raise HTTPException(status_code=409, detail={"error": {
+            "code": "account_declared_in_config",
+            "message": f"'{account}' is already declared for copilot in config"}})
+    try:
+        device_code = DEVICE_FLOWS.device_code(handle)
+    except DeviceFlowExpired as e:
+        raise HTTPException(status_code=410, detail={"error": {
+            "code": "device_flow_expired", "message": str(e)}})
+    except KeyError:
+        raise HTTPException(status_code=404, detail={"error": {
+            "code": "device_flow_unknown", "message": "No such device flow; start a new one"}})
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.post(
+            COPILOT_ACCESS_TOKEN_URL, headers={"Accept": "application/json"},
+            json={"client_id": COPILOT_CLIENT_ID, "device_code": device_code,
+                  "grant_type": "urn:ietf:params:oauth:grant-type:device_code"})
+    body = decode_json_response(response) or {}
+    token = body.get("access_token")
+    if not token:
+        # authorization_pending / slow_down 是正常的中间态，不是错误。
+        error = body.get("error") or "unknown"
+        pending = error in ("authorization_pending", "slow_down")
+        return {"pending": pending, "error": None if pending else error,
+                "interval": DEVICE_FLOWS.view(handle)["interval"] if pending else None}
+    try:
+        validation = await _validate_credential("copilot", account, token, {})
+    except Exception as e:
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "validation_unreachable", "message": f"{type(e).__name__}"}})
+    if not validation.get("ok"):
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "credential_rejected_upstream",
+            "message": "GitHub issued a token but Copilot did not accept it; nothing was stored.",
+            "validation": validation}})
+    try:
+        stored = await store.put("copilot", account, token, {}, validation=validation)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "credential_write_failed", "message": f"{type(e).__name__}"}})
+    DEVICE_FLOWS.finish(handle)
+    if key_policy_store is not None and validation.get("models"):
+        try:
+            await key_policy_store.set_account_capability(account, validation["models"])
+        except Exception as e:
+            logger.warning("credentials: capability write failed for %s: %s", account, type(e).__name__)
+    return {"pending": False, "credential": stored, "validation": validation,
+            "activation": "next rolling restart"}
+
+
+def _copilot_endpoints() -> list:
+    """已配置的 Copilot 端点；未配置渠道时为空。
+
+    用 getattr 逐层取，与 `_collect_model_catalog` 同一写法 —— 这些运维视图在
+    渠道未配置或只装了一半时也必须能返回，不能靠属性存在来假设。
+    """
+    return list(getattr(getattr(copilot_proxy, "load_balancer", None), "endpoints", []) or [])
+
+
+# Why a provider is not a path for this model, as a closed set so the
+# Dashboard can branch and tests can assert. `None` means it is a candidate.
+MESSAGES_PATH_REASONS = frozenset({'provider_not_configured', 'no_endpoint_permits_model'})
+
+
+def _messages_path_views(model: str) -> list:
+    """每个 Anthropic Messages provider 对这个模型的路径状态，按生效顺序。
+
+    为什么要逐个列出而不是只列能服务的：工作台此前只显示 OpenAI 风格那一份顺序，
+    于是 ADB 根本不出现，运维无法区分「有意不在此面」和「漏了」。**缺席本身就是
+    那个问题**，所以服务不了的 provider 也要出现并说明原因。
+
+    `forwarded_model` 把「同一模型三种拼法」摆出来 —— 配 Foundry 的 deployments
+    必须用 Foundry 的拼法，这是运维最容易配错的一处。
+    """
+    pools = _messages_pools()
+    views = []
+    for provider in _messages_provider_order(model):
+        pool = pools.get(provider)
+        endpoints = list(getattr(getattr(pool, 'load_balancer', None), 'endpoints', ()) or ())
+        forwarded = claude_identity.rewrite(model, provider) if model else model
+        if pool is None:
+            serving, reason = 0, 'provider_not_configured'
+        else:
+            # 问 supports() 的那一个收口，不在这里复述它的条件（会漂移）。
+            # Databricks/Foundry 的 WorkspaceEndpoint 没有 supports()，由同一个
+            # endpoint_permits_model 按 models / unity_gateway_models 门控。
+            serving = sum(1 for ep in endpoints if endpoint_permits_model(
+                ep, forwarded if hasattr(ep, 'supports') or not forwarded else forwarded.lower()))
+            reason = None if serving else 'no_endpoint_permits_model'
+        views.append({
+            'provider': provider,
+            'label': PROVIDER_LABELS.get(provider, provider),
+            'configured': pool is not None,
+            'forwarded_model': forwarded,
+            'endpoints_total': len(endpoints),
+            'endpoints_serving_model': serving,
+            'reason': reason,
+        })
+    return views
+
+
+def _copilot_model_id(model: str) -> str:
+    """How GHCP spells this model — for **diagnostics only**.
+
+    The Copilot capability snapshot holds the ids the upstream returned, so a
+    question about a Claude model has to be asked in Copilot's spelling or the
+    answer is `not_in_capability` for a model it serves.
+
+    Deliberately *not* pushed down into `_copilot_support_reason`: that is the
+    candidate-decision choke point, and the OpenAI-style path forwards the
+    caller's model id verbatim (only `_serve_messages_across_providers`
+    rewrites). Rewriting inside the choke point would let `supports()` promise a
+    spelling the request body then sends unchanged — a 404 from the upstream
+    instead of an honest refusal here.
+    """
+    return claude_identity.rewrite(model, 'copilot') if model else model
+
+
+def _model_routing_reset_view(model: str) -> dict:
+    """`DELETE /admin/model-routing/{model}` 之后这条规则会变成什么。
+
+    删除是「回到基线」而不是「回到默认顺序」—— 与 `allowed_models` 回落 config
+    的 `models`、启用态回落 `enabled:` 完全同一条降级规则。把它算在服务端是因为
+    它要与生效顺序共用那一个折算函数；在前端照抄一遍，两边就会在有基线的模型上
+    给出不同答案，而不一致的那一份正是确认框里被当真的那份。
+    """
+    store = key_policy_store
+    baseline = store.model_routing_baseline(model) if store is not None else {}
+    providers = baseline.get("providers", ())
+    return {
+        "providers": list(providers),
+        "copilot_accounts": list(baseline.get("copilot_accounts", ())),
+        "effective_openai_order": list(_openai_order_from(providers)),
+        "effective_messages_order": list(_messages_order_from(providers)),
+        # 基线自己就可能把 claude 开在 OpenAI 风格入口上，那种情况下清除规则
+        # **不会**关闭那两个入口。
+        "opens_claude_on_openai_entry_points": (
+            "claude" in model.lower()
+            and any(p in OPENAI_STYLE_PROVIDERS for p in providers)),
+        "source": "config" if baseline else "default",
+    }
+
+
+def _model_routing_view(model: str) -> dict:
+    """一条规则的三段：模型 → provider 顺序 → GHCP 账户。"""
+    store = key_policy_store
+    endpoints = _copilot_endpoints()
+    # 直接问 `supports()` 而不是复述它的条件：启用态、per-model 账户选择、
+    # allowed_models、capability 与 config 的 models 列表全在那一个收口里，
+    # 在这里再写一遍必然漂移。不传 api_type —— 要答的是「这条规则有没有把
+    # 候选清空」，而不是某一个入口的候选集。
+    #
+    # 问的是 **GHCP 自己的拼法**：capability 快照存的是上游返回的 id，而
+    # `_messages_path_views` 早就按 `forwarded` 问同一个收口。两处拼法不同
+    # 时，同一个响应会既说 Copilot 这一跳能服务、又说没有账户能服务它。
+    effective = [ep.name for ep in endpoints if ep.supports(_copilot_model_id(model))]
+    # 两段各自问一次「值 + 来源」。来源必须由查找本身给出：一条 config 基线规则
+    # 若渲染成「已保存」，运维会去找一行并不存在的数据库记录 —— 本仓库视为
+    # 比没有诊断更糟的那种「诊断与判断打架」。
+    preference, preference_source = (store.model_preference_resolution(model)
+                                     if store is not None else ((), None))
+    accounts, accounts_source = (store.model_accounts_resolution(model)
+                                 if store is not None else ((), None))
+    return {
+        "model": model,
+        "providers": list(preference),
+        # 'overlay' = 策略库里的行，'config' = ConfigMap 的 model_routing 基线，
+        # null = 两处都没有规则（按默认顺序）。
+        "providers_source": preference_source,
+        "effective_openai_order": list(_openai_provider_order(model)),
+        "copilot_accounts": list(accounts),
+        "copilot_accounts_source": accounts_source,
+        # 客户端算不出这个：要同时拿到 capability、allowed_models 和启用态。
+        "effective_copilot_accounts": effective,
+        # 有端点却一个都不合格 = 这条规则把 GHCP 候选清空了。不是错误（provider
+        # fallback 仍在），但运维必须被告知，否则会以为流量已经指到 GHCP。
+        # 压根没配 Copilot 不算 —— 那不是规则造成的。
+        "copilot_candidates_empty": bool(endpoints) and not effective,
+        "opens_claude_on_openai_entry_points": ("claude" in model.lower()
+                                                and _model_pinned_to_openai_style_provider(model)),
+        # 清除这条规则后会回到什么。没有 config 基线时就是今天的默认顺序与
+        # 「不限定账户」，所以调用方不需要分支判断「有没有基线」。
+        "reset_to": _model_routing_reset_view(model),
+        # /v1/messages 面的三条路径各自状态。服务不了的也列出来并说明原因 ——
+        # 缺席正是「看不出 ADB 是有意不在此面还是漏了」的根源。
+        "effective_messages_order": list(_messages_provider_order(model)),
+        "messages_paths": _messages_path_views(model),
+    }
+
+
+@app.get("/admin/model-routing")
+async def admin_model_routing(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：per-model 的 provider 优先序与 GHCP 账户选择。
+
+    同时返回两个下拉的数据源，让这一个端点自足 —— Dashboard 把三段呈现为一行，
+    分三次请求去凑选项会让「有哪些模型可选」和「规则里写了什么」不同步。
+    """
+    _require_admin_access(request, x_api_key)
+    store = key_policy_store
+    preferences = store.model_preferences_snapshot() if store is not None else {}
+    selections = store.model_accounts_snapshot() if store is not None else {}
+    # config 基线声明的模型也要列出来，否则策略库不可达时整页是空的 —— 而那恰好
+    # 是基线在生效、最需要看见它的时候。每行自带 `*_source` 说明来自哪一层。
+    baseline = store.routing_baseline_snapshot() if store is not None else {}
+    accounts = [{"account": ep.name, "enabled": _copilot_account_enabled(ep)}
+                for ep in _copilot_endpoints()]
+    return {
+        # 两个维度各自都能单独成规则，所以列表是它们的并集。
+        "preferences": [_model_routing_view(model)
+                        for model in sorted(set(preferences) | set(selections)
+                                            | set(baseline))],
+        "providers": list(PROVIDER_IDS),
+        "provider_labels": dict(PROVIDER_LABELS),
+        # 两个协议面各发一份选项。只给 OpenAI 面那一份时，工作台的顺序下拉里唯一的
+        # 「Foundry」是 azure_openai（gpt 那一面），选它对 Claude 毫无作用，而真正
+        # 想选的 azure_anthropic 根本无法命名 —— 一个没有选项的面就是配不了的面。
+        "default_openai_order": list(OPENAI_STYLE_PROVIDERS),
+        "default_messages_order": list(claude_identity.DEFAULT_CLAUDE_ORDER),
+        # 下拉数据源。known_models 是运维核验过的时点目录，不是供应商能力认证。
+        "known_models": _collect_openai_model_ids(),
+        "copilot_accounts_available": accounts,
+        "policy": _policy_status_view(),
+        "note": _model_routing_note(),
+    }
+
+
+def _codex_visibility_rules() -> dict:
+    store = key_policy_store
+    return store.codex_visibility() if store is not None else dict(CODEX_VISIBILITY_BASELINE)
+
+
+def _codex_visibility_row(model, catalog, client_version, rules) -> dict:
+    store = key_policy_store
+    rule, source = (store.codex_visibility_resolution(model) if store is not None
+                    else (CODEX_VISIBILITY_BASELINE.get(model), "config" if model in CODEX_VISIBILITY_BASELINE else None))
+    in_seed = model in codex_catalog._seed()
+    return {
+        "model": model,
+        # reason 与 /models 的 `models` 数组同一份判断，null = Codex 里看得到。
+        "reason": codex_catalog.exclusion_reason(model, catalog, client_version, rules),
+        "in_seed": in_seed,
+        "routable": model in catalog,
+        "entry_points": list(catalog.get(model) or ()),
+        "rule": rule,
+        "source": source,
+        # 种子外条目的上下文窗口、reasoning 档位等全取自模板，不是该模型自己的。
+        "inferred_metadata": bool(not in_seed and rule and rule.get("template")),
+    }
+
+
+@app.get("/admin/codex-models")
+async def admin_codex_models(request: Request, client_version: Optional[str] = None,
+                             x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：Codex 选择器里每个模型看得到与否、以及为什么。
+
+    行集合 = 可路由模型 ∪ 种子 ∪ 有规则的模型（Claude 除外 —— 它们永不进 Codex，
+    列出来只是噪音）。`client_version` 可选，按它判版本门槛。
+    """
+    _require_admin_access(request, x_api_key)
+    catalog = _collect_model_catalog()
+    rules = _codex_visibility_rules()
+    universe = (set(catalog) | set(codex_catalog._seed()) | set(rules))
+    models = sorted(m for m in universe
+                    if codex_catalog.exclusion_reason(m, catalog, None, rules) != "claude_excluded")
+    return {
+        "models": [_codex_visibility_row(m, catalog, client_version, rules) for m in models],
+        "templates": sorted(codex_catalog._seed()),
+        "reasons": list(codex_catalog.EXCLUSION_REASONS),
+        "client_version": client_version,
+        "policy": _policy_status_view(),
+    }
+
+
+@app.put("/admin/codex-models/{model}")
+async def admin_set_codex_model(model: str, request: Request,
+                                x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """设置一个模型的 Codex 可见性：`{"shown": bool, "template": slug|null}`。
+
+    运行时 overlay，即时生效。规则在写入前整条校验，非法则 400 且不落库。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Codex visibility storage is not configured."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be a JSON object"}})
+    entry_points = _collect_model_catalog().get(model)
+    if entry_points and RESPONSES_ENTRY_POINT not in entry_points:
+        # 这条规则永远不会生效：Codex 只走 Responses。落库只会留下一条看着像配好了的死规则。
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_codex_visibility",
+            "message": f"{model} has no verified /v1/responses entry point, so Codex cannot use it."}})
+    try:
+        codex_catalog.validate_rule(model, payload)
+        await key_policy_store.set_codex_visibility(
+            model, shown=payload.get("shown"), template=payload.get("template"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_codex_visibility", "message": str(e)}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    catalog = _collect_model_catalog()
+    return {**_codex_visibility_row(model, catalog, None, _codex_visibility_rules()),
+            "policy": _policy_status_view()}
+
+
+@app.delete("/admin/codex-models/{model}")
+async def admin_clear_codex_model(model: str, request: Request,
+                                  x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """清除该模型的 overlay 规则，回到 config `codex_models` 基线（没声明则为种子默认）。幂等。"""
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Codex visibility storage is not configured."}})
+    try:
+        await key_policy_store.clear_codex_visibility(model)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    catalog = _collect_model_catalog()
+    return {**_codex_visibility_row(model, catalog, None, _codex_visibility_rules()),
+            "policy": _policy_status_view()}
+
+
+@app.put("/admin/model-routing/{model}")
+async def admin_set_model_routing(model: str, request: Request,
+                                  x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：设置某模型的 provider 优先序与 GHCP 账户选择。
+
+    两段都是可选的：省略 `providers` 只改账户，省略 `copilot_accounts` 不动账户。
+    `copilot_accounts: []` / `null` 是**显式清除**，回到「不限定」的基线。
+
+    两段都在任何写入**之前**校验完 —— 第三个字段打错一个字母却让 provider 那半边
+    已经生效，是最难排查的一种半应用。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Model routing storage is not configured."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    payload = payload or {}
+    has_providers = "providers" in payload
+    has_accounts = "copilot_accounts" in payload
+    if not has_providers and not has_accounts:
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": "Provide 'providers' and/or 'copilot_accounts'"}})
+    selection = ()
+    try:
+        if has_providers:
+            ordered_providers(payload.get("providers"))
+        if has_accounts:
+            selection = normalise_accounts(payload.get("copilot_accounts"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_model_routing", "message": str(e)}})
+    if has_accounts and selection:
+        configured = {ep.name for ep in _copilot_endpoints()}
+        unknown = sorted(set(selection) - configured)
+        if unknown:
+            # 名字写错就静默生效 = 把该模型的 GHCP 候选清空，而 UI 上看着像配好了。
+            raise HTTPException(status_code=400, detail={"error": {
+                "code": "unknown_copilot_account",
+                "message": (f"Not configured Copilot endpoints: {', '.join(unknown)}. "
+                            "GET /admin/copilot/accounts lists the available names.")}})
+    try:
+        if has_providers:
+            await key_policy_store.set_model_preference(model, payload.get("providers"))
+        if has_accounts:
+            await key_policy_store.set_model_accounts(model, payload.get("copilot_accounts"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_model_routing", "message": str(e)}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {**_model_routing_view(model), "policy": _policy_status_view()}
+
+
+@app.get("/admin/model-routing/{model}")
+async def admin_model_routing_candidates(model: str, request: Request,
+                                         x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：**一个模型、每个账户、各自被哪一层摘掉**。
+
+    回答的是「这个账户为什么不接这个模型的流量」。逐层裁决与总裁决一起返回，
+    所以不必靠对照两个页面去推 —— 两个账户维度的层（per-model 的账户选择与
+    per-account 的 allowed_models）是交集，光看一边永远得不出结论。
+
+    列出**全部**已配置账户而不只是候选：被摘掉的那几行正是打开这个视图要看的。
+    reason 取自 `CopilotEndpoint.supports()` 背后那同一个函数，不是另写一份判断。
+
+    `serves_model_ignoring_selection` 回答「若选上它，它能服务吗」，让 Dashboard
+    能在**保存之前**算出生效候选（客户端只做一次交集，不复制策略）。
+
+    注意 reason 和 capability 一样是**时点**判断，不是能力认证。
+    """
+    _require_admin_access(request, x_api_key)
+    if not copilot_proxy:
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": "GitHub Copilot is not configured"}})
+    store = key_policy_store
+    selection = set(store.model_accounts(model)) if store is not None else set()
+    accounts = []
+    # 同 `_model_routing_view`：capability 存的是上游的拼法，逐层裁决必须用
+    # GHCP 自己的 id 去问，否则一个它确实在服务的 Claude 模型会被报成
+    # `not_in_capability`。
+    asked = _copilot_model_id(model)
+    for ep in _copilot_endpoints():
+        policy = _copilot_account_policy(ep.name)
+        reason = _copilot_support_reason(ep, asked)
+        ignoring = _copilot_support_reason(ep, asked, ignore_model_selection=True)
+        accounts.append({
+            "account": ep.name,
+            "enabled": _copilot_account_enabled(ep),
+            "enablement_source": "operator" if policy.get("enabled_decided") else "config",
+            "selected": ep.name in selection,
+            "serves_model": reason is None,
+            "reason": reason,
+            # 「选上它会怎样」与「现在它怎样」分开报：没有前者，勾一个没有该
+            # 模型能力的账户会看起来成功，直到请求失败才暴露。
+            "serves_model_ignoring_selection": ignoring is None,
+            "reason_ignoring_selection": ignoring,
+            # 不是排除原因，是通配警告：没发现过能力的账户服务所有模型。
+            "capability_known": bool(policy["capability"]),
+            "requests": ep.total_requests,
+            "circuit_open": ep.circuit_open,
+        })
+    return {
+        **_model_routing_view(model),
+        "accounts": accounts,
+        "reasons": sorted(COPILOT_EXCLUSION_REASONS),
+        "policy": _policy_status_view(),
+        "counters_are_process_local": True,
+        "note": ("Per-account verdicts for one model, each naming the layer that decided. "
+                 "A null reason means the account is a candidate. reason is point-in-time, "
+                 "like capability, and is not a capability certification."),
+    }
+
+
+@app.delete("/admin/model-routing/{model}")
+async def admin_clear_model_routing(model: str, request: Request,
+                                    x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：清除整条规则，回到默认顺序与不限定账户（claude-* 随之重新被拒）。
+
+    两个维度一起清：UI 上这是一行，「清除」只清一半会留下看不见的账户限定。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Model routing storage is not configured."}})
+    try:
+        await key_policy_store.clear_model_preference(model)
+        await key_policy_store.clear_model_accounts(model)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {**_model_routing_view(model), "policy": _policy_status_view()}
+
+
+async def _discover_copilot_capability(endpoint: "CopilotEndpoint") -> list:
+    """问上游该账户实际服务哪些模型。时点发现，不是能力认证。
+
+    用网关自己的 editor 头部 —— 缺了它们 GitHub 会以 `Please only use
+    approved clients for Copilot.` 回 403，我排查时就先被这一点误导过。
+    """
+    session = await copilot_proxy.get_session_token(endpoint)
+    headers = {"Authorization": f"Bearer {session}", "Accept": "application/json",
+               "Editor-Version": COPILOT_HEADERS["Editor-Version"],
+               "Editor-Plugin-Version": COPILOT_HEADERS["Editor-Plugin-Version"],
+               "Copilot-Integration-Id": COPILOT_HEADERS["Copilot-Integration-Id"],
+               "User-Agent": COPILOT_HEADERS["User-Agent"]}
+    url = (endpoint.session_base_url or COPILOT_DEFAULT_BASE_URL).rstrip("/") + "/models"
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        response = await client.get(url, headers=headers)
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "capability_discovery_failed",
+            "message": f"Upstream returned {response.status_code} for the account model list."}})
+    payload = decode_json_response(response)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail={"error": {
+            "code": "capability_discovery_failed", "message": "Unparsable model list."}})
+    return _copilot_capability_models(payload)
+
+
+# 只收网关有入口的类型：上游同一清单里还有 embeddings（实测 3 个）与 decisions
+# （2 个），本网关没有对应的 GHCP 入口，收进来会让 /models 宣传一个不存在的能力。
+# `image` 自 2026-12-17 起有了 `/v1/images/*`。
+#
+# 上游每个条目还自带 supported_endpoints（实测与我手工核验的结果一致），
+# 用它替代静态注解表是更准的做法，但会改变 capability 的数据形状，留到第二步。
+COPILOT_DISCOVERED_TYPES = ("chat", "image")
+
+
+def _copilot_capability_models(payload: dict) -> list:
+    return sorted({str(item.get("id")) for item in (payload.get("data") or [])
+                   if isinstance(item, dict) and item.get("id")
+                   and (item.get("capabilities") or {}).get("type") in COPILOT_DISCOVERED_TYPES})
+
+
+def _copilot_candidate_universe() -> tuple:
+    """要拿来问「这个账户服务得了几个模型」的模型集合。
+
+    目录 ∪ 各账户已发现的 capability：目录是人工核验过的时点快照，而 capability
+    是上游事实，刚发现、还没进目录的模型照样是真实可服务的。只取目录会把它们
+    算成零，于是一个正常工作的账户看起来像是闲置的。
+    """
+    models = set(_collect_openai_model_ids())
+    for ep in _copilot_endpoints():
+        models |= set(_copilot_account_policy(ep.name)["capability"])
+    return tuple(sorted(models))
+
+
+def _copilot_account_view(endpoint: "CopilotEndpoint", universe=None) -> dict:
+    policy = _copilot_account_policy(endpoint.name)
+    # 「已启用」与「真的在接流量」是两个问题。账户可以开着却一个模型都服务不了
+    # —— 因为**另一层**（路由页写的 per-model 账户选择）把它从每个模型上摘掉了。
+    # 只显示开关会让人读成「开着就是在用」。ALB 把这种「已注册但没有规则路由到
+    # 它」单独报成 unused 而不是 unhealthy，正是同一个理由。
+    if universe is None:
+        universe = _copilot_candidate_universe()
+    serves = sum(1 for model in universe if endpoint.supports(model))
+    return {
+        "account": endpoint.name,
+        "serves_models": serves,
+        "receiving_traffic": serves > 0,
+        # 生效态 = 配置基线，被显式写入接管后由写入决定。enablement_source 说明
+        # 这个值现在由谁决定 —— 「未启用」与「已停用」都不接流量，但只有后者
+        # 是运维的决定，两者混为一谈会让人以为自己关过某个从没开过的账户。
+        "enabled": _copilot_account_enabled(endpoint),
+        "enabled_in_config": bool(getattr(endpoint, "enabled_in_config", True)),
+        "enablement_source": "operator" if policy.get("enabled_decided") else "config",
+        "configured_models": list(endpoint.models or []),
+        "api_types": list(endpoint.api_types),
+        "capability": list(policy["capability"]),
+        "capability_at": policy["capability_at"],
+        "allowed_models": list(policy["allowed_models"]) if policy["allowed_models"] else None,
+        "token_source": endpoint.token_source.get("type"),
+        "requests": endpoint.total_requests,
+        "circuit_open": endpoint.circuit_open,
+    }
+
+
+@app.get("/admin/copilot/accounts")
+async def admin_copilot_accounts(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：Copilot 账户的启用态、已发现能力与允许模型。
+
+    只返回账户名与模型名，**不返回任何 token 或可反推的前缀**。请求数是端点
+    的进程内累计，重启归零。
+    """
+    _require_admin_access(request, x_api_key)
+    if not copilot_proxy:
+        raise HTTPException(status_code=404, detail={"error": {"message": "GitHub Copilot is not configured"}})
+    # 一次算好，所有账户共用 —— 每行各算一遍会把这个只读视图变成 N× 的工作。
+    universe = _copilot_candidate_universe()
+    return {
+        "accounts": [_copilot_account_view(ep, universe)
+                     for ep in copilot_proxy.load_balancer.endpoints],
+        # 说清 serves_models 是按什么数出来的：时点目录 ∪ 已发现能力，
+        # 不是「世上所有模型」。
+        "catalogue_models": len(universe),
+        "policy": _policy_status_view(),
+        "counters_are_process_local": True,
+        "note": ("capability is a point-in-time discovery from upstream, not a capability "
+                 "certification. The effective model set is capability ∩ allowed_models. "
+                 "receiving_traffic is 'enabled AND a candidate for at least one known "
+                 "model' — an enabled account can still serve nothing if a per-model "
+                 "account selection excluded it everywhere."),
+    }
+
+
+@app.put("/admin/copilot/accounts/{account}")
+async def admin_set_copilot_account(account: str, request: Request,
+                                    x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：切换账户启用态与允许模型（只能在已发现 capability 内勾选）。"""
+    _require_admin_access(request, x_api_key)
+    if not copilot_proxy:
+        raise HTTPException(status_code=404, detail={"error": {"message": "GitHub Copilot is not configured"}})
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Account policy storage is not configured."}})
+    endpoint = next((ep for ep in copilot_proxy.load_balancer.endpoints if ep.name == account), None)
+    if endpoint is None:
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": f"Account '{account}' is not a configured Copilot endpoint"}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    payload = payload or {}
+    kwargs = {}
+    if "enabled" in payload:
+        kwargs["enabled"] = payload["enabled"]
+    if "allowed_models" in payload:
+        kwargs["allowed_models"] = payload["allowed_models"]
+    if not kwargs:
+        raise HTTPException(status_code=400, detail={"error": {
+            "message": "Provide 'enabled' and/or 'allowed_models'"}})
+    # 配置声明为 inert 的账户没有 configured_models，直接启用就等于通配：它会
+    # 成为每个模型的候选，包括自己席位没有的那些。先发现能力，再启用。
+    if (kwargs.get("enabled") is True and not getattr(endpoint, "enabled_in_config", True)
+            and not endpoint.models and not _copilot_account_policy(account)["capability"]):
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "capability_unknown",
+            "message": (f"Account '{account}' is declared inert in config and has no discovered "
+                        "capability, so enabling it would make it a candidate for every model. "
+                        f"POST /admin/copilot/accounts/{account}/discover first.")}})
+    try:
+        await key_policy_store.set_account(account, **kwargs)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_account_policy", "message": str(e)}})
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {"account": _copilot_account_view(endpoint), "policy": _policy_status_view()}
+
+
+@app.post("/admin/copilot/accounts/{account}/discover")
+async def admin_discover_copilot_account(account: str, request: Request,
+                                          x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：重新发现该账户的模型能力并存快照。会调用一次上游。"""
+    _require_admin_access(request, x_api_key)
+    if not copilot_proxy:
+        raise HTTPException(status_code=404, detail={"error": {"message": "GitHub Copilot is not configured"}})
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Account policy storage is not configured."}})
+    endpoint = next((ep for ep in copilot_proxy.load_balancer.endpoints if ep.name == account), None)
+    if endpoint is None:
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": f"Account '{account}' is not a configured Copilot endpoint"}})
+    models = await _discover_copilot_capability(endpoint)
+    try:
+        await key_policy_store.set_account_capability(account, models)
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {"account": _copilot_account_view(endpoint), "discovered": len(models),
+            "policy": _policy_status_view()}
+
+
+def _require_admin_key(request: Request, x_api_key: Optional[str]) -> str:
+    actual_key = _extract_api_key(request, x_api_key)
+    if not _verify_lb_api_key(actual_key):
+        raise HTTPException(status_code=401, detail={"error": {"message": "Invalid API key"}})
+    return actual_key
+
+
+# ---- Dashboard 面板会话 ----
+#
+# 面板的每次写入都需要凭据，而用 LB API Key 充当它意味着要么每保存一次重输一遍，
+# 要么把 key 放在页面脚本的变量里。独立密码配 HttpOnly cookie 同时解决两件事：
+# 会话由浏览器携带，**页面脚本什么都不持有**，XSS 也就没有可偷的东西。
+#
+# 它不替代 API Key —— curl、脚本、以及没配密码的部署仍按 header 鉴权。这是多一条
+# 入口，不是换一条。
+#
+# 为什么必须有长度下限和退避：密码是人设的、天生低熵，所以在线猜测才是现实威胁；
+# 而 `/admin/*` 由没有 OAuth 的那个 ingress 提供，对公网可达。
+PANEL_PASSWORD_ENV = "LB_DASHBOARD_PASSWORD"
+PANEL_SESSION_COOKIE = "lb_panel"
+PANEL_SESSION_TTL_SECONDS = 1800          # 30 分钟滑动窗口
+PANEL_PASSWORD_MIN_LENGTH = 12
+PANEL_LOCKOUT_THRESHOLD = 5
+PANEL_LOCKOUT_BASE_SECONDS = 30
+PANEL_LOCKOUT_MAX_SECONDS = 3600
+# 存验证器而不是密码。上游凭据必须可重放给上游所以用 AES 封装；面板密码只需要
+# **验证**，所以单向哈希严格更好 —— 即使 LB_CREDENTIAL_KEY 泄露也推不出密码，
+# 而且这条路径压根不依赖那把密钥。
+PANEL_PASSWORD_ALGORITHM = "pbkdf2_sha256"
+PANEL_PASSWORD_ITERATIONS = 600_000
+PANEL_PASSWORD_SALT_BYTES = 16
+
+# token 的 sha256 → 过期时刻。**存摘要不存明文**：真正的 token 只在浏览器 cookie 里，
+# 进程重启后全部会话失效（与「刷新页面即失效」相当，不是故障）。
+_PANEL_SESSIONS: Dict[str, float] = {}
+# 客户端标识 → (连续失败次数, 锁定到期时刻)。进程内，重启归零；它挡的是在线暴力，
+# 不是分布式撞库。
+_PANEL_FAILURES: Dict[str, tuple] = {}
+
+
+def _panel_password_env() -> Optional[str]:
+    """env 里的面板密码（**基线**）；未配置或过短时返回 None。
+
+    返回 None 意味着这条基线不可用，**不是无需密码** —— 调用方必须在两个来源
+    都没有时让登录整体不可用。
+
+    故意不进 `LB_SETTINGS`：`/config/effective` 会把整个 settings 字典返回给任何
+    持有效 key 的调用方。
+    """
+    raw = os.getenv(PANEL_PASSWORD_ENV) or ""
+    if not raw:
+        return None
+    if len(raw) < PANEL_PASSWORD_MIN_LENGTH:
+        # 只报长度要求，不报配了什么。长度判的是**字符数**而不是字节数 ——
+        # `kubectl describe secret` 报字节，多字节密码会在那边看着够长。
+        logger.error("panel: %s is shorter than %d characters; panel login stays disabled",
+                     PANEL_PASSWORD_ENV, PANEL_PASSWORD_MIN_LENGTH)
+        return None
+    return raw
+
+
+def _panel_password_overlay() -> Optional[str]:
+    """存储里的验证器（**overlay**），没有则 None。
+
+    与其他每一层共用那条降级规则：overlay 缺失或未加载时回落配置基线，这里的
+    基线是 env。注意回落的后果在这一层比别处尖锐 —— 多副本下改过密码的副本用
+    新的，其余副本到重启前仍认 env 里的旧密码。
+    """
+    store = key_policy_store
+    if store is None:
+        return None
+    return store.panel_password_verifier()
+
+
+def _panel_password_source() -> str:
+    """密码此刻由谁提供：`store` / `env` / `none`。只回来源，不回内容。"""
+    if _panel_password_overlay():
+        return "store"
+    return "env" if _panel_password_env() is not None else "none"
+
+
+def _panel_password_configured() -> bool:
+    return _panel_password_source() != "none"
+
+
+def _panel_password_seal(password: str) -> str:
+    """把密码变成 `算法$迭代数$盐$哈希`。同步 CPU 操作，调用方必须丢进线程。"""
+    salt = secrets.token_bytes(PANEL_PASSWORD_SALT_BYTES)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PANEL_PASSWORD_ITERATIONS)
+    return "$".join((PANEL_PASSWORD_ALGORITHM, str(PANEL_PASSWORD_ITERATIONS),
+                     base64.b64encode(salt).decode(), base64.b64encode(digest).decode()))
+
+
+def _panel_password_verify_sealed(password: str, verifier: str) -> bool:
+    """同步校验。迭代数从验证器里读，所以调整成本不会作废既有记录。"""
+    try:
+        algorithm, iterations, salt_b64, digest_b64 = verifier.split("$")
+        if algorithm != PANEL_PASSWORD_ALGORITHM:
+            return False
+        expected = base64.b64decode(digest_b64)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(),
+                                     base64.b64decode(salt_b64), int(iterations))
+    except Exception:
+        # 坏掉的验证器不放行 —— 它是 overlay，但「读不懂」不等于「没有」。
+        logger.error("panel: stored password verifier is unreadable; refusing to accept it")
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+async def _panel_password_matches(supplied: str) -> bool:
+    """overlay 优先，缺失回落 env。两个都没有 → 一律不通过。"""
+    verifier = _panel_password_overlay()
+    if verifier:
+        # PBKDF2 是六十万轮 HMAC，放在事件循环里会把整个进程卡住。
+        return await asyncio.to_thread(_panel_password_verify_sealed, supplied, verifier)
+    baseline = _panel_password_env()
+    if baseline is None:
+        return False
+    return hmac.compare_digest(supplied, baseline)
+
+
+async def _panel_check_password(client: str, supplied: str) -> None:
+    """校验密码并维护退避；不通过就抛，通过则清计数。
+
+    登录与改密码共用这一个 —— 改密码要出示当前密码，如果那条路径不计退避，
+    它就是一个绕过登录退避的猜测通道。
+    """
+    remaining = _panel_lockout_remaining(client)
+    if remaining:
+        # 锁定期内连正确密码也拒 —— 否则退避只是减速带，第六次猜对照样进得去。
+        # 响应也不区分对错，不然它就成了一个旁路的密码预言机。
+        raise HTTPException(status_code=429, headers={"Retry-After": str(remaining)},
+                            detail={"error": {
+                                "code": "too_many_attempts",
+                                "message": "Too many attempts. Try again later."}})
+    if not await _panel_password_matches(supplied):
+        _panel_note_failure(client)
+        raise HTTPException(status_code=401, detail={"error": {
+            "code": "invalid_panel_password", "message": "Incorrect password."}})
+    _PANEL_FAILURES.pop(client, None)
+
+
+def _panel_client_id(request: Request) -> str:
+    """退避的计数单位。取直连地址而不是 XFF —— 后者由调用方提供，可以随手伪造，
+    拿它做 key 等于让攻击者自带无限多个配额。"""
+    return getattr(getattr(request, "client", None), "host", None) or "unknown"
+
+
+def _panel_lockout_remaining(client: str) -> int:
+    count, until = _PANEL_FAILURES.get(client, (0, 0.0))
+    if count < PANEL_LOCKOUT_THRESHOLD:
+        return 0
+    remaining = until - time.time()
+    if remaining <= 0:
+        return 0
+    return max(1, int(math.ceil(remaining)))
+
+
+def _panel_note_failure(client: str) -> None:
+    count, _ = _PANEL_FAILURES.get(client, (0, 0.0))
+    count += 1
+    # 到达阈值后每次失败再翻倍，有上限。
+    excess = max(0, count - PANEL_LOCKOUT_THRESHOLD)
+    delay = min(PANEL_LOCKOUT_BASE_SECONDS * (2 ** excess), PANEL_LOCKOUT_MAX_SECONDS)
+    _PANEL_FAILURES[client] = (count, time.time() + delay)
+
+
+def _panel_session_create() -> str:
+    token = secrets.token_urlsafe(32)
+    _PANEL_SESSIONS[hashlib.sha256(token.encode()).hexdigest()] = (
+        time.time() + PANEL_SESSION_TTL_SECONDS)
+    return token
+
+
+def _panel_session_expiry(request: Request, *, renew: bool = False) -> Optional[float]:
+    """该请求携带的会话的到期时刻；无效或过期返回 None。
+
+    `renew=True` 时滑动续期 —— 持续操作不该被踢，闲置才该。
+    """
+    token = request.cookies.get(PANEL_SESSION_COOKIE)
+    if not token:
+        return None
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    expires_at = _PANEL_SESSIONS.get(digest)
+    if expires_at is None:
+        return None
+    if expires_at <= time.time():
+        # 过期条目立刻丢掉，不留在表里。
+        _PANEL_SESSIONS.pop(digest, None)
+        return None
+    if renew:
+        expires_at = time.time() + PANEL_SESSION_TTL_SECONDS
+        _PANEL_SESSIONS[digest] = expires_at
+    return expires_at
+
+
+def _panel_cookie_kwargs(request: Request) -> dict:
+    # Secure 只在 https 下加：本地 http 调试时带 Secure 的 cookie 根本不会被存下来。
+    forwarded = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    secure = request.url.scheme == "https" or forwarded == "https"
+    return {"httponly": True, "samesite": "strict", "secure": secure,
+            # 最小作用域：`/stats/dashboard` 本身不需要这个 cookie。
+            "path": "/admin"}
+
+
+def _require_admin_access(request: Request, x_api_key: Optional[str]) -> str:
+    """面板会话或 API Key，二者之一。
+
+    所有 admin 端点共用这一处收口，所以加一种入口不需要逐个端点改。
+    """
+    if _panel_session_expiry(request, renew=True) is not None:
+        return "panel-session"
+    return _require_admin_key(request, x_api_key)
+
+
+@app.get("/admin/session")
+async def admin_session_status(request: Request):
+    """面板会话状态。**不需要凭据** —— 页面第一个请求就是它，用来回答「要不要登录、
+    怎么登录」；要求凭据才能问这个问题是循环的。
+
+    只回答布尔与剩余秒数，不回显密码、不回显 token。
+    """
+    expires_at = _panel_session_expiry(request)
+    return {
+        "authenticated": expires_at is not None,
+        "expires_in": max(0, int(expires_at - time.time())) if expires_at else 0,
+        "password_configured": _panel_password_configured(),
+        # 来源而非内容。页面要据此说清「改密码会覆盖 env」还是「这是首次设置」，
+        # 否则运维改完会以为 Secret 里那份还在生效。
+        "password_source": _panel_password_source(),
+        # 让 UI 知道该显示密码框还是回落到 API Key 框。
+        "auth_methods": (["panel_password", "api_key"] if _panel_password_configured()
+                         else ["api_key"]),
+        "session_ttl_seconds": PANEL_SESSION_TTL_SECONDS,
+        "note": ("The session cookie is HttpOnly, so page scripts never hold a credential. "
+                 "Sessions are process-local and do not survive a restart."),
+    }
+
+
+@app.post("/admin/session")
+async def admin_session_login(request: Request,
+                              x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """用面板密码**或**一个有效的 API Key 换一个 HttpOnly 会话 cookie。
+
+    为什么 API Key 也能换：没配面板密码的部署要回落到 key，而如果那条路径让页面
+    脚本一直持着 key，「脚本不持有凭据」就只在一半情况下成立。两条入口都换成
+    同一种会话，这个性质才是无条件的。安全上也等价 —— 能出示有效 key 的人本来
+    就能直接调用每个 admin 端点。
+
+    退避只计密码路径：API Key 是高熵的，而且拿面板的失败去锁住运维脚本是另一种
+    自伤。
+    """
+    configured = _panel_password_configured()
+    client = _panel_client_id(request)
+    try:
+        payload = await request.json()
+    except Exception:
+        # 纯 API Key 登录不需要 body，所以无法解析不等于出错。
+        payload = {}
+    supplied = (payload or {}).get("password")
+
+    if isinstance(supplied, str) and supplied:
+        if not configured:
+            raise HTTPException(status_code=503, detail={"error": {
+                "code": "panel_password_not_configured",
+                "message": (f"No panel password is set: neither a stored one nor "
+                            f"{PANEL_PASSWORD_ENV} (at least "
+                            f"{PANEL_PASSWORD_MIN_LENGTH} characters). Panel login is "
+                            "disabled; use an API key.")}})
+        await _panel_check_password(client, supplied)
+    else:
+        key = _extract_api_key(request, x_api_key)
+        if not (key and _verify_lb_api_key(key)):
+            if not configured:
+                raise HTTPException(status_code=503, detail={"error": {
+                    "code": "panel_password_not_configured",
+                    "message": (f"No panel password is set: neither a stored one nor "
+                                f"{PANEL_PASSWORD_ENV} (at least "
+                                f"{PANEL_PASSWORD_MIN_LENGTH} characters). Supply a valid "
+                                "API key instead.")}})
+            raise HTTPException(status_code=400, detail={"error": {
+                "code": "password_required",
+                "message": "Provide a 'password' string, or a valid API key."}})
+
+    # 重新登录替换旧会话，而不是越堆越多。单用户面板不需要并发会话。
+    if _panel_session_expiry(request) is not None:
+        stale = request.cookies.get(PANEL_SESSION_COOKIE) or ""
+        _PANEL_SESSIONS.pop(hashlib.sha256(stale.encode()).hexdigest(), None)
+    token = _panel_session_create()
+    response = JSONResponse({
+        "authenticated": True,
+        "expires_in": PANEL_SESSION_TTL_SECONDS,
+        "note": "The session is in the cookie; nothing is returned for scripts to store.",
+    })
+    response.set_cookie(PANEL_SESSION_COOKIE, token,
+                        max_age=PANEL_SESSION_TTL_SECONDS, **_panel_cookie_kwargs(request))
+    return response
+
+
+@app.delete("/admin/session")
+async def admin_session_logout(request: Request):
+    """登出：服务端失效 token，并清掉浏览器里的那一份。
+
+    没有会话时也返回 200 —— 这是幂等的「确保已登出」，不是「删除一条记录」。
+    """
+    token = request.cookies.get(PANEL_SESSION_COOKIE)
+    if token:
+        _PANEL_SESSIONS.pop(hashlib.sha256(token.encode()).hexdigest(), None)
+    response = JSONResponse({"authenticated": False})
+    kwargs = _panel_cookie_kwargs(request)
+    # 只删服务端条目会让浏览器继续发一个已经没用的 cookie。
+    response.delete_cookie(PANEL_SESSION_COOKIE, path=kwargs["path"],
+                           samesite=kwargs["samesite"], secure=kwargs["secure"],
+                           httponly=kwargs["httponly"])
+    return response
+
+
+async def _panel_password_proof(request: Request, x_api_key: Optional[str],
+                                payload: dict) -> str:
+    """证明调用方有权改面板密码。返回用了哪条凭据，便于回执说清。
+
+    会话本身不够：它可能是用 API Key 换来的，那并不证明调用方知道当前密码。
+    所以要么出示当前密码，要么出示一把有效的 API Key —— 后者是 break-glass，
+    它不多给任何权限（持 key 的人本来就能调每个 admin 端点），但它是**存储里的
+    密码被忘记之后唯一的回头路**。
+    """
+    key = _extract_api_key(request, x_api_key)
+    if key and _verify_lb_api_key(key):
+        return "api_key"
+    current = payload.get("current_password")
+    if not (isinstance(current, str) and current):
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "current_password_required",
+            "message": ("Provide 'current_password', or a valid API key. A session alone "
+                        "does not prove knowledge of the current password.")}})
+    if not _panel_password_configured():
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "panel_password_not_configured",
+            "message": "No panel password is set; supply a valid API key to set the first one."}})
+    await _panel_check_password(_panel_client_id(request), current)
+    return "current_password"
+
+
+def _panel_sessions_except(keep: Optional[str]) -> None:
+    """除调用方自己那一条外，全部失效。
+
+    改过密码还留着旧会话等于改了一半。保留自己那条只是不让人刚改完就被踢出去。
+    """
+    survivor = hashlib.sha256(keep.encode()).hexdigest() if keep else None
+    for digest in [d for d in _PANEL_SESSIONS if d != survivor]:
+        _PANEL_SESSIONS.pop(digest, None)
+
+
+@app.put("/admin/panel-password")
+async def admin_set_panel_password(request: Request,
+                                   x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：设置或更改面板密码（存**单向验证器**，不存密码）。
+
+    写入的是 PBKDF2-SHA256 验证器，所以即使 `LB_CREDENTIAL_KEY` 泄露也推不出
+    密码，而且这条路径不依赖那把密钥。**忘记即不可恢复** —— 回头路是用一把
+    有效的 LB API Key 重新设置。
+
+    存储是 overlay、env 是基线，所以写入成功后这个副本就不再认 env 里那份。
+    **策略存储只在启动时加载**，因此多副本部署里其余副本在重启前仍认旧密码；
+    改完请同步 Secret 再滚动重启。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": ("Panel password storage is not configured; set "
+                        f"{PANEL_PASSWORD_ENV} instead.")}})
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    new = payload.get("new_password")
+    if not isinstance(new, str) or not new:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "new_password_required", "message": "Provide a 'new_password' string."}})
+    # 校验顺序：先证明身份，再看新密码是否合格，最后才写。长度判**字符数**。
+    used = await _panel_password_proof(request, x_api_key, payload)
+    if len(new) < PANEL_PASSWORD_MIN_LENGTH:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "panel_password_too_short",
+            "message": (f"The panel password must be at least {PANEL_PASSWORD_MIN_LENGTH} "
+                        "characters. Note that is characters, not bytes.")}})
+    try:
+        verifier = await asyncio.to_thread(_panel_password_seal, new)
+        await key_policy_store.set_panel_password_verifier(verifier)
+    except Exception as e:
+        # 写失败则旧密码仍然有效，不假装成功。
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    logger.info("panel: password verifier updated (proof=%s); other sessions invalidated", used)
+    _panel_sessions_except(request.cookies.get(PANEL_SESSION_COOKIE))
+    return {"configured": True, "password_source": _panel_password_source(),
+            "other_sessions_invalidated": True,
+            "note": ("A verifier was stored; the password itself is not kept and cannot be "
+                     "recovered. The stored password overrides the environment variable on "
+                     "this replica only — the policy store is read at startup, so other "
+                     "replicas keep accepting the environment password until they restart.")}
+
+
+@app.delete("/admin/panel-password")
+async def admin_clear_panel_password(request: Request,
+                                     x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：清除存储的密码，回到 env 基线。
+
+    与「重置渠道限制」同一个形状：overlay 只能被显式删除，删掉就回落基线。
+    env 也没配时，这会让面板登录整体不可用 —— 那是正确结果，不是故障。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Panel password storage is not configured."}})
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    await _panel_password_proof(request, x_api_key, payload if isinstance(payload, dict) else {})
+    try:
+        await key_policy_store.clear_panel_password_verifier()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    logger.info("panel: stored password verifier cleared; falling back to the environment")
+    _panel_sessions_except(request.cookies.get(PANEL_SESSION_COOKIE))
+    source = _panel_password_source()
+    return {"configured": source != "none", "password_source": source,
+            "other_sessions_invalidated": True,
+            "note": ("Back to the environment baseline. If it is unset, panel login is now "
+                     "unavailable — which is the intended outcome, not a failure.")}
+
+
+def _policy_status_view() -> dict:
+    if key_policy_store is None:
+        return {"state": "disabled", "backend": "none", "tenants": 0,
+                "last_loaded_at": None, "last_error_type": None,
+                "unrestricted_when_unavailable": True}
+    return key_policy_store.status()
+
+
+@app.get("/admin/api-keys")
+async def admin_api_keys(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：列出已激活密钥的**身份**与渠道限制。
+
+    只返回掩码与 sha256 前缀，绝不返回密钥明文；短密钥连掩码都不给，因为
+    露出 8/10 个字符等于交出大半个秘密。请求数与最后使用时间是**进程内**
+    计数，Pod 重启归零，不代表密钥未被使用。
+    """
+    _require_admin_access(request, x_api_key)
+    keys = []
+    for key, tenant in sorted(API_KEY_TO_TENANT.items(), key=lambda item: item[1]):
+        usage = TENANT_USAGE.get(tenant) or {}
+        allowed = _allowed_providers(tenant)
+        keys.append({
+            "tenant": tenant,
+            "masked": key_mask(key),
+            "fingerprint": key_fingerprint(key),
+            "providers": sorted(allowed),
+            "restricted": allowed != ALL_PROVIDERS,
+            "requests": usage.get("requests", 0),
+            "last_used_at": usage.get("last_used_at"),
+        })
+    return {
+        "keys": keys,
+        "providers": list(PROVIDER_IDS),
+        "provider_labels": dict(PROVIDER_LABELS),
+        "policy": _policy_status_view(),
+        "counters_are_process_local": True,
+        "note": ("Masked identity and fingerprint only; plaintext keys are never returned. "
+                 "Request counts are process-local and reset on restart."),
+    }
+
+
+@app.put("/admin/api-keys/{tenant}/providers")
+async def admin_set_tenant_providers(tenant: str, request: Request,
+                                     x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：设置某租户允许使用的后端 provider（allowlist）。
+
+    allowlist 只做减法 —— 它不能让某 provider 服务它本来不支持的模型。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Provider policy storage is not configured."}})
+    if tenant not in set(API_KEY_TO_TENANT.values()):
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": f"Tenant '{tenant}' has no registered API key"}})
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail={"error": {"message": "Body must be JSON"}})
+    try:
+        providers = normalise_providers((payload or {}).get("providers"))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_providers", "message": str(e)}})
+    try:
+        stored = await key_policy_store.set_providers(tenant, providers)
+    except Exception as e:
+        # 写失败时执行中的策略保持不变，不假装成功。
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {"tenant": tenant, "providers": list(stored), "policy": _policy_status_view()}
+
+
+@app.delete("/admin/api-keys/{tenant}/providers")
+async def admin_reset_tenant_providers(tenant: str, request: Request,
+                                       x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：清除该租户的渠道限制，回到配置基线。
+
+    PUT 要求至少一个 provider（允许空集等于把租户锁在门外），所以设过限制之后
+    一直没有回到「不限制」的路径。这就是那个反向操作：它落在与降级规则同一个
+    位置 —— config 声明了哪些 provider，就回到那些。
+
+    已经没有限制时也返回 200：这是幂等的重置，不是「删除一条记录」。
+    """
+    _require_admin_access(request, x_api_key)
+    if key_policy_store is None:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_store_unavailable",
+            "message": "Provider policy storage is not configured."}})
+    if tenant not in set(API_KEY_TO_TENANT.values()):
+        raise HTTPException(status_code=404, detail={"error": {
+            "message": f"Tenant '{tenant}' has no registered API key"}})
+    try:
+        await key_policy_store.clear_providers(tenant)
+    except Exception as e:
+        # 与 PUT 对称：写失败时执行中的限制保持不变，不假装已经重置。
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "policy_write_failed", "message": f"{type(e).__name__}"}})
+    return {"tenant": tenant, "providers": sorted(_allowed_providers(tenant)),
+            "restricted": False, "policy": _policy_status_view()}
+
+
+@app.post("/admin/api-keys/reload")
+async def admin_api_keys_reload(request: Request, x_api_key: Optional[str] = Header(None, alias="x-api-key")):
+    """运维端点：从源（CONFIG_PATH）重读客户端密钥，无需重启 Pod。
+
+    与 /admin/copilot/reload 同一个模型：**在源头轮换，再让网关重读**。网关
+    不生成也不存储客户端密钥。
+
+    只重读 auth 段，不重建 proxy —— 重建会影响在途请求，超出轮换需要。
+    解析或校验失败时保留原有注册，绝不留下空 map。`${ENV}` 形式的值取自
+    进程环境，文件更新不会改变它们，仍需滚动重启。
+    """
+    _require_admin_access(request, x_api_key)
+    config_path = os.getenv("CONFIG_PATH", "config.yaml")
+    try:
+        raw = Path(config_path).read_text()
+    except OSError as e:
+        raise HTTPException(status_code=503, detail={"error": {
+            "code": "config_source_unreadable", "message": f"{type(e).__name__}"}})
+    try:
+        document = yaml.safe_load(raw)
+        if not isinstance(document, dict):
+            raise ValueError("configuration root must be a mapping")
+        auth_config = document.get("auth") or {}
+        if not isinstance(auth_config, dict):
+            raise ValueError("auth section must be a mapping")
+        single = expand_env_vars(auth_config.get("api_key", "") or "")
+        keys_dict = auth_config.get("api_keys")
+        env_interpolated = any(
+            isinstance(value, str) and "${" in value
+            for value in [auth_config.get("api_key", "") or "", *((keys_dict or {}).values())])
+        built = _build_api_key_map(single, keys_dict)
+        if not built:
+            raise ValueError("source declares no usable API key")
+    except Exception as e:
+        # 校验在替换之前，所以此处旧密钥仍然有效。
+        raise HTTPException(status_code=400, detail={"error": {
+            "code": "invalid_key_source", "message": str(e)}})
+
+    before = sorted(set(API_KEY_TO_TENANT.values()))
+    API_KEY_TO_TENANT.clear()
+    API_KEY_TO_TENANT.update(built)
+    after = sorted(set(API_KEY_TO_TENANT.values()))
+    logger.info("[Auth] api keys re-read from source: %d key(s), tenants=%s", len(built), after)
+    return {
+        "reloaded": True,
+        "source": config_path,
+        "keys": len(built),
+        "tenants": after,
+        "tenants_added": sorted(set(after) - set(before)),
+        "tenants_removed": sorted(set(before) - set(after)),
+        "env_interpolated": env_interpolated,
+        "note": ("Only the auth section was re-read; providers and pools are untouched. "
+                 "Values written as ${ENV} come from the process environment, so a file "
+                 "update alone does not change them — those still need a rolling restart."),
+    }
+
+
 @app.get("/stats")
 async def stats():
     result = proxy.get_stats()
+    # 渠道限制的降级要可见：未加载时不施加限制，这里如实报告而不是静默。
+    result["provider_policy"] = _policy_status_view()
     # 端点级 per-model Est. Cost 仍反映本次会话内的负载分布
     for ep in result.get("endpoints", []):
         for model_name, mstats in (ep.get("model_stats") or {}).items():
@@ -8735,6 +12607,16 @@ async def stats():
         result["azure_openai"] = azure_stats
     if copilot_proxy:
         result["github_copilot"] = copilot_proxy.get_stats()
+    foundry = getattr(proxy, "foundry", None)
+    if foundry is not None:
+        # 刻意不走 calculate_cost：MODEL_PRICING 按模型名**子串**匹配，Foundry 的
+        # `claude-opus-5-5` 会命中 `opus-5-5` 从而被套上 Anthropic 公开 per-token 价。
+        # Foundry 按 Azure Marketplace 的 CCU 计量，是另一个单位 —— 自信的错数字比
+        # 空白更糟，而 0 会在面板里汇总成「免费」。pricing 显式说明这是未知而非遗漏。
+        result["azure_anthropic"] = {
+            **foundry.get_stats(),
+            "pricing": {"status": "unknown", "basis": "ccu_not_per_token"},
+        }
     return result
 
 

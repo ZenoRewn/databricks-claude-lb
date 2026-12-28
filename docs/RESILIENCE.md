@@ -166,6 +166,14 @@ call sites — there a 401 really does mean the endpoint's own credential
 (`dapi` token / `api-key`) is bad, so counting it is correct. The kill switch
 `COPILOT_STATEFUL_401_NEUTRAL=false` restores the legacy behaviour.
 
+### Repeated identical bodies after `response.failed` count once
+
+2026-10-22: one Codex conversation (five identical 4,428,689-byte bodies) received `response.created → response.failed` five times; each resend counted as an endpoint failure and tripped `zenoren-icloud` account-wide, so an unrelated `claude-opus-5-5` request then got 503. The same model served 4–13 MB image requests that day, so size alone was not the cause.
+
+Within one error streak, a **payload-scoped** failure whose body fingerprint was already counted does not increment `consecutive_errors` (`total_errors` still does). Payload-scoped means upstream accepted the stream and then emitted `response.failed`; auth, transport, 5xx and every other failure keep the old counting even for an identical body. Fingerprints are a 12-hex BLAKE2b keyed by a per-process random key, held only in memory (at most 64 per streak) and cleared on success. Different bodies failing still trip the breaker. The repeat is logged as `lb_repeat_payload_failure`.
+
+This does not make the poisoned request succeed and does not replay it. `response.failed` now logs `upstream_error_code` / `upstream_error_type` (safe identifiers only, never the message) plus `payload_fingerprint`, so the next occurrence can be classified from evidence before any request-level reclassification is considered.
+
 ## Compatibility and metrics
 
 Existing endpoint `total_errors`, `total_requests`, `active_requests`,
@@ -243,10 +251,99 @@ domain and are deliberately not pre-seeded.
   unsupported-model rejection, may follow the existing configured Azure route.
   No new provider/account/model substitution policy is added.
 
+* **A retry inherits the request's remaining deadline.** The per-attempt startup
+  budget is `min(fixed budget, remaining deadline)`, resolved by
+  `effective_startup_seconds()`; `startup_budget_source` in the send event says
+  whether the deadline actually bound it. Below `UPSTREAM_MIN_RETRY_SECONDS`
+  (default 5) a retry is **not started** — it cannot finish, so it only buys
+  tail latency, upstream load and replay exposure. Replay *safety* is still
+  decided solely by `_replay_safe_transport_failure`; budget is a separate
+  question in a separate function, because the safety predicate also chooses the
+  terminal status code, where time left is irrelevant.
+
+  With the defaults (1800s total, 180s startup) the clamp only engages late in a
+  long request, so it would **not** have altered the 2026-10-16 event, where
+  three attempts took 367s in total and each ended at ~121s because upstream
+  sent RST_STREAM. It matters when a startup override is large enough that three
+  attempts can consume the whole total budget, or when upstream hangs instead of
+  resetting. This is a correctness property, not a fix for that incident.
+
 HTTP semantics reference: RFC 9110 sections 9.2.2, 10.2.3, 15.5.5, 15.6.4.
 In particular, no received-content heuristic establishes POST idempotency.
 Circuit-pattern reference:
 https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker
+
+<a id="recovery-observability"></a>
+
+### Recovery is observable, because it depends on traffic arriving
+
+HALF_OPEN only means *a* trial may be admitted; a real business request has to
+show up to claim it. So "the cooldown ended N seconds ago and nobody has tried"
+is an operational fact, not an inference. On 2026-10-16 a GHCP circuit sat
+recoverable for roughly nine minutes and the gap had to be reconstructed from
+logs afterwards.
+
+`resilience_stats` (hence `/stats` and `/metrics`) now reports:
+
+| Field | Question it answers |
+|---|---|
+| `cooldown_elapsed_seconds` | How long has it been eligible with no trial running? `0` while still cooling down |
+| `seconds_since_last_trial` | When did anything last try? `null` if nothing ever did |
+| `last_trial_outcome` | `succeeded` / `failed` / `inconclusive`, or `null` |
+| `last_trial_age_seconds` | How stale is that verdict |
+| `trial_in_flight_age_seconds` | How long the current trial has held the slot (`null` = none; **not** `0`, which would conflate "nothing running" with "just started") |
+
+Trial admission events carry **why** they were admitted — `small_input_evidence`,
+`preference_window_remaining`, `admitted_payload_small`,
+`admitted_estimate_complete` — because the small-request preference already
+existed and nothing reported whether it had evidence to act on, leaving "did it
+work" unanswerable.
+
+Inconclusive settlements carry `inconclusive_kind` (`cancelled` / `neutral`) and
+`upstream_headers_received`. That last field is the discriminator that was
+missing: a cancellation *before* any response header tells us nothing about
+upstream, while one *after* headers at least proves upstream accepted the
+stream. `null` means the request was not measured — absence, not `False`.
+
+A breaker trip also reports `contributing_attempts` and
+`contributing_requests`, because they are different numbers (see below).
+
+<a id="deliberately-unchanged"></a>
+
+### Evaluated after 2026-10-16 and deliberately not changed
+
+Each of these was proposed, has a real argument for it, and was left alone with
+a reason. `tests/test_circuit_admission.py::DeliberatelyUnchangedTests` pins all
+three, so changing one later is a decision rather than a side effect.
+
+**The breaker still counts attempts, not business requests.** One replay-safe
+failure is retried up to three times, so a threshold of five can be filled by
+two requests — and in the 2026-10-16 event it was (three code-7 attempts of one
+small request, two of a large one). Recounting per request sounds more honest
+but makes protection *later*: a genuinely dead endpoint would need five failing
+requests, each burning its own three long attempts first. Raising the threshold
+is worse still — it just means more requests experience the long failure. So the
+amplification is reported on the transition event and the arithmetic stands.
+
+**An inconclusive trial still rearms the full cooldown.** Shortening it would
+help exactly the observed case — a client disconnected 90 seconds into a trial,
+before upstream sent any header, and the endpoint paid another 60 seconds for
+zero evidence. But the full cooldown is what prevents a cancel/reprobe storm,
+and one incident is thin evidence for relaxing a protection boundary. The
+discriminator (`inconclusive_kind` + `upstream_headers_received`) is now
+recorded; the policy waits for data.
+
+**Nothing probes the upstream on its own.** A background recovery probe would
+remove the dependency on suitable traffic, but it sends a real, billable
+inference request — the `say ok` that closed the circuit on 2026-10-16 was a
+real call with real cost, not a read-only health check. The wait is exposed as a
+number instead, and intervening stays a human decision.
+
+Still unknown and **not** claimed to be fixed: which layer emitted the
+RST_STREAM and why. The image-detector unification (see
+`docs/OBSERVABILITY_AND_CONTEXT.md`) fixed a real defect that plausibly affected
+the image-bearing subset, but it cannot explain the small request that failed
+the same way with no images at all.
 
 ## Health endpoints
 
@@ -365,11 +462,66 @@ null response, no delivered content, and their existing attempt budget. The code
 also still counts toward the shared circuit, so sustained refusal trips the
 breaker and stops the retries rather than amplifying an overload.
 
+### Replay-safe is not the same as replay-useful
+
+Retrying a `REFUSED_STREAM` is safe, but retrying it *on the same connection* is
+futile, and until 2026-10-17 that is exactly what happened. Copilot runs HTTP/2,
+so every request multiplexes over one pooled connection. GitHub enforces an
+undocumented per-connection stream limit and, on reaching it, sends **no
+`GOAWAY`** — it simply refuses each new stream with code 7 and cancels already
+accepted ones after an exact 120.0s idle with code 8. httpcore's
+`is_available()` consults `_used_all_stream_ids`, `_connection_error` and the h2
+state machine; a silent refusal touches none of them, so the pool kept handing
+out the dead connection, including to the retries:
+
+    req 1605f0cc  attempt0 -> stream 685 refused   attempt1 -> 689 refused
+    req b409791b  attempt0 -> stream 695 refused   attempt1 -> 699 refused
+
+Each wasted retry also counted toward the shared circuit, so three business
+requests produced five errors and tripped a threshold of five.
+
+The fix is graceful retirement: setting the reuse gate removes the connection
+from *new* stream assignment while in-flight streams drain, because httpcore
+closes a connection when it is closed, expired or a surplus idle one — never
+merely because it is unavailable. That is the `GOAWAY` the server never sent.
+Rebuilding the client would abort live responses, so it stays a manual tool
+(`/admin/copilot/reset-pool`). Retirement fires on REFUSED_STREAM (before the
+retry), on a stream silent past the prefirst-content threshold, and proactively
+at `COPILOT_H2_RETIRE_STREAM_ID`. `copilot_h2_stream_id_watermark` makes the
+approach to the ceiling visible before it is reached.
+
+This was not a request-size problem: the same 0.9–3.0 MB bodies completed 112
+times in the preceding thirteen minutes at p50 5.9s to headers. Size only
+correlates because a large reasoning request occupies its stream for minutes, so
+it is the one still alive when the connection dies. Compression would change
+nothing. Evidence: [2026-10-17 receipt](reviews/2026-10-17-ghcp-h2-connection/REPORT.md).
+
+The ceiling's actual unit — streams, connection age or bytes — remains
+unconfirmed, as does which layer owns the 120.0s idle timeout.
+
 `GOAWAY` carrying `NO_ERROR` is an orderly shutdown (RFC 7540 §6.8), not a
 fault, and no longer accumulates circuit errors. The stream is still lost and
 the client still sees a failure; the endpoint simply is not unhealthy. It is not
 replay-safe — a clean connection close says nothing about whether this stream
 was already processed. `GOAWAY` with any real error code still counts.
+
+Since 2026-12-01 a `NO_ERROR` GOAWAY usually no longer loses the stream at all.
+h2 4.4.1 closed the whole connection state machine on any GOAWAY and httpcore
+1.0.9 then raised on every in-flight stream, so the first half of the §6.8
+two-step shutdown (`last_stream_id = 2^31-1`, «everything open will still be
+processed») aborted a 1 MB Codex request 0.26s after send. `h2_graceful_drain.py`
+patches both libraries for client connections and `NO_ERROR` only: the
+connection stops taking new streams, streams ≤ `last_stream_id` keep sending
+their body and reading their response, streams above it get httpcore's own
+`ConnectionNotAvailable` re-route (provably unprocessed), and the connection
+closes once drained. A socket that dies mid-drain still surfaces as the typed
+GOAWAY, so the two rules above (out of the circuit, not replay-safe) are
+unchanged. The no-replay invariant is untouched: nothing here re-sends a stream
+the server may have processed. Private internals are pinned by source
+fingerprint in `tests/test_h2_graceful_goaway.py`; counters are
+`h2_graceful_goaway_total` / `h2_drained_streams_total` /
+`h2_rerouted_streams_total` / `h2_drain_interrupted_total` in `/metrics`, and
+each drain logs `kind: h2_graceful_goaway`.
 
 Do not suppress unknown EOF failures or blacklist prompts.
 VS Code/Mac/provider equivalence and production acceptance remain unverified.

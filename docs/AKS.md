@@ -2,17 +2,25 @@
 
 Author: Zeno Ren
 
-2026-10-10 已发布应用源码 `5f2463e`：落地两项 h2 协议保证 —— `REFUSED_STREAM` 进入重放白名单（**自编写以来首次扩展**，有 RFC 7540 §8.1.4 依据，生产未验证）、`GOAWAY`+`NO_ERROR` 不再累积熔断错误；另含裸 `response.failed` 的明确归因与 `elevated_input` 提示层。维护约 66 秒，三探针、账本与清理通过。上游三类拒绝均未解决。见 [本次发布回执](reviews/2026-10-10-replay-aks/REPORT.md)。以下为历史发布记录，不代表当前运行版本。
+## 当前运行版本
 
-2026-10-10 曾发布应用源码 `97c7e64`：首个内容前停滞信号、恢复优先窗口的证据门控。维护约 48 秒，三个常规业务探针、账本与清理通过。**首次提交被 preflight 以 `old_backend_not_healthy` 正当拒绝**（Azure MySQL 处于 Stopped，646 条用量事件悬在内存），启动数据库后 646 条全部落盘再重新发布；发布后另有一次独立 rollout 移除 `COPILOT_RECOVERY_PREFERENCE_SECONDS=0`。上游 120 秒取消与限流均未解决。见 [本次发布回执](reviews/2026-10-10-stall-aks/REPORT.md)。以下为历史发布记录，不代表当前运行版本。
+最近一次已记录的 AKS 发布：**2026-12-22，应用源码 `a36a83c`**：接入 GHCP Claude Opus/Sonnet 5.6；ADB 改用 workload identity（`auth: aad`），ConfigMap 同步改写。见 [本次回执](reviews/2026-12-22-claude-5-6-adb-entra/REPORT.md)。
 
-2026-10-09 曾发布应用源码 `fea7d60`：h2 协议取证、Copilot 模型/API 局部熔断、冷却后小请求优先窗口与上下文提示。维护约 156 秒，三个常规业务探针、账本与清理通过。本次上线的是取证与局部保护，**不是对断流故障的修复**；发布后 30 分钟观察期零协议错误不构成故障已消除的证据。本次未做数据库快照与独立 QA。见 [本次发布回执](reviews/2026-10-09-stream-aks/REPORT.md)。以下为历史发布记录，不代表当前运行版本。
+上一次：**2026-11-18，应用源码 `31b84fc`**：GPT-6.2 Astra/Sol 接入，并修复让 Copilot 价格刷新整份被拒的两处解析阻塞（促销后价格句、图像模型表）；维护约 64 秒、7 条探针全通过。见 [本次回执](reviews/2026-11-18-gpt-6-2-onboarding/REPORT.md)。上一次为 2026-10-27 的 `461de98`，见 [其回执](reviews/2026-10-27-identity-all-output-items/REPORT.md)。
 
-2026-10-08 曾发布应用源码 `284ca53`：图片在独立源图预算内逐张缩小后再检查 100M 输出预算。维护约 98 秒，三个常规业务探针、账本与清理通过；额外 108M 大图请求已通过 LB 准入并保留全部图片，但 Copilot 返回 503，端到端生成未通过，未重发。见 [本次发布回执](reviews/2026-10-08-image-budget-aks/REPORT.md)。以下为历史发布记录，不代表当前运行版本。
+更早：**2026-10-26，应用源码 `c638187`**：per-model 路由有了 config 基线（`model_routing`），并让策略库加载失败后重试到成功。修的是一条被误读成「配置丢失」的降级 —— `zeno-sea-mysql` 处于 Stopped，`reload()` 每次启动超时，而这一层的基线是硬编码默认顺序，所以每次发布都像规则被清空（实际一条没丢）。维护 51.7 秒、11 阶段一次通过。**ConfigMap 加 `model_routing` 是独立的第二步**，先用校验 Pod 跑过 `load_config` 才动生产；顺序不能反，旧镜像忽略该段而新镜像会校验它。见 [本次回执](reviews/2026-10-26-routing-config-baseline/REPORT.md)。
 
-2026-10-01 已发布应用源码 `7b71cdb`：每周 Copilot 官方价格刷新与汇流 Logo 已在 AKS 生效，维护约 57 秒，业务、账本与清理验收通过。见 [本次发布回执](reviews/2026-10-01-pricing-aks/REPORT.md)。下文 9 月 30 日记录为此前发布，不代表当前运行版本。
+更早：**2026-10-22，应用源码 `09a9abb`**：同一请求体反复 `response.failed` 不再把整个账户熔断，并补记上游错误码诊断，仅换镜像，见 [本次回执](reviews/2026-10-22-failed-payload-scope/REPORT.md)。
 
-2026-09-30 曾完成应用源码 `ccb25cd` 的 AKS 发布，维护约 63 秒，新增 Dashboard、明亮配色及 Release 标识；业务、账本、路由与清理通过，见 [Dashboard 部署回执](reviews/2026-09-30-dashboard-aks/REPORT.md)。当天较早的 `1d75685` 发布另见 [前次回执](reviews/2026-09-30-aks-release/REPORT.md)。配置、指标版本与兼容性变化见 [当前契约](OBSERVABILITY_AND_CONTEXT.md)。本轮新增渠道能力 JSON 如需使用，应先审阅来源与有效期，再作为单独只读文件挂载；不从 `config/effective` 或 Git revision 注解单独推断运行文件一致。图片裁剪默认值和 token-count 鉴权变化仍需真实客户端验收。本文历史 live 表格不构成当前现场快照，也不授权整份覆盖生产 manifest。
+再更早：**2026-10-22，应用源码 `51507c5`**，修 GHCP 逐 delta 换 message ID 导致长回答因 `identity_mapping_limit` 中断，仅换镜像、控制器无需重建，见 [本次回执](reviews/2026-10-22-ghcp-identity-digest/REPORT.md)。
+
+再上一次：**2026-10-19，应用源码 `53615db`**，维护 78.5 秒，11 个阶段一次通过，三协议业务探针、账本与清理验收通过。修的是一条**已经在生产发生过**的策略绕过：Anthropic Messages 面的候选判断经 `LoadBalancer.select_endpoint()`，而那里只看 config 声明的 `models` 列表 —— Copilot 账户声明 `models: []`（= all），谓词恒真，于是启用态 / `allowed_models` / per-model 账户选择 / 已发现能力**四层全部被跳过**。实测一次强制走 copilot 的 `/v1/messages` 落在运维从未启用的 `zenoren-msft` 上，而 `/admin/model-routing/{model}` 同时报它被排除。**首次提交在 preflight 以 403 中止**（`maintenance_started_at: null`，生产未被触碰）：2026-10-18 的凭据迁移给 Deployment 加了 `envFrom` 却漏了把该 Secret 名加进 `Role/lb-release-controller-target` —— 正是下面那条注意事项说过的情况，且 `plan` 阶段不会暴露它。补上后换新 release ID 重跑一次通过。本次运行文件清单未变（仍 24 个），**控制器不需要重建**。见 [本次回执](reviews/2026-10-19-messages-account-policy/REPORT.md)。
+
+上一次（2026-10-17，`0a9f830`）是 Claude 三路径上线与 Foundry 凭据首次投产，当时**控制器必须重建**（新增运行文件让 `APP_FILES` 从 21 变 22，而 `validate_plan` 在控制器进程内断言文件集合完全相等）—— 新增运行时文件时记得这条，见 [上一次回执](reviews/2026-10-17-three-paths-release/REPORT.md)。
+
+**历次发布记录不在本文维护，而在 [验证与发布索引](reviews/README.md)** —— 那里逐次记录范围、失败、修复与未验证边界。此处曾堆叠逐次发布的摘要，与索引重复、且在 2026-10-14 至 10-16 的四次发布中都没有被同步更新，于是「当前运行版本」这一行长期指向早已不在线上的 `5f2463e`。一份事实只在一个地方维护。
+
+判断线上究竟跑什么**只能读 live 对象或 `/version`**：本仓库的文档、`deploy/k8s/` 示例与 Git 最新提交都不是生产事实（2026-10-16 我把示例 manifest 的 `LOG_FORMAT=json` 当成线上形态，由此得出的结论是反的）。配置、指标版本与兼容性变化见 [当前契约](OBSERVABILITY_AND_CONTEXT.md)。渠道能力 JSON 如需使用，应先审阅来源与有效期，再作为单独只读文件挂载；不从 `config/effective` 或 Git revision 注解单独推断运行文件一致。**本文的历史 live 表格不构成当前现场快照，也不授权整份覆盖生产 manifest。**
 
 把 `databricks-claude-lb` 部署到 Azure Kubernetes Service，目标是**单 Pod 长期稳定运行 + GitHub Copilot token 完全自动刷新 + 无需重启 Pod 即可滚动 Secret**。
 
@@ -38,7 +46,7 @@ Author: Zeno Ren
 
 | 盲 apply 的动作 | 后果 |
 |---|---|
-| 覆盖 ConfigMap | repo 里敏感字段是 `${DATABRICKS_TOKEN_*}` 占位符，而 live Deployment 的 `envFrom` 是空的 → 占位符无处展开 → `expand_env_vars()` 拿到字面量 `${...}` 当 token → **9 个 Databricks endpoint 全部 401** |
+| 覆盖 ConfigMap | 命名约定已对齐，但 **storage 档不同**：示例是 `usage_data_dir`（JSON 单写者），live 是 `usage_storage.type: mysql`。整份覆盖会把 MySQL 连接配置整段抹掉 → 用量落到容器内的本地文件，**且 provider 归因失效**（那个主键只有 MySQL 后端有）。引用对不上时自 2026-10-18 起会**拒绝启动**而不是静默 401（`resolve_credential`），更容易发现，但单副本下仍是停服。注意早先这里写的「拿到字面量 `${...}` 当 token」不准确：`expand_env_vars` 替换成的是**空串**，不是字面量 |
 | 覆盖 Deployment | config 挂载点从 live 的 `/app/config.yaml` 变成 repo 的 `/etc/claude-lb`，同时 `CONFIG_PATH` 被设成 `/etc/claude-lb/config.yaml` —— 二者自洽，但若只 apply 了 ConfigMap 没 apply Deployment（或反之）就找不到配置文件 |
 | 创建 PVC + usage-data 卷 | live 走的是 MySQL 后端（`usage_storage.type: mysql`），凭空多一个 RWO PVC 且 `Recreate` 策略被带回 |
 | 挂 copilot-cache | live 里那个 secret 叫 `claude-lb-copilot-auth` 而不是 repo 的 `claude-lb-copilot-cache`，直接 apply 会因 secret 不存在而 Pod Pending |
@@ -49,29 +57,59 @@ Author: Zeno Ren
 
 | 项 | repo（本仓库） | live（zeno-apps/claude-lb） |
 |---|---|---|
-| ConfigMap 敏感字段 | `${LB_API_KEY}` / `${DATABRICKS_TOKEN_*}` 占位符 | ❌ **16 个字段明文**（LB key、9 ADB PAT、4 Azure key、MySQL 密码、GH token） |
-| `envFrom` | `secretRef: claude-lb-secrets` | ❌ 空；`claude-lb-secrets` 不存在 |
-| config 挂载点 | `/etc/claude-lb`（配 `CONFIG_PATH`） | `/app/config.yaml`（未设 `CONFIG_PATH`，靠默认值恰好匹配） |
+| ConfigMap 敏感字段 | `${LB_API_KEY}` / `${ADB_TOKEN_<端点名>}` 占位符 | ✅ **已收敛（2026-10-18）**：17 个字段均为 `${ENV}` 引用，`last-applied` 注解里那份整份明文副本也已清除。repo 示例同日改用同一套**按端点名生成**的命名，两侧不再是两套约定 |
+| `envFrom` | `secretRef: claude-lb-upstream-credentials` | ✅ 同名（17 键） |
+| `azure_anthropic`（Foundry） | ✅ 已补（2026-10-18）；此前示例里**完全没有这一段**，照抄装出来的网关会少掉第三条 Claude 路径 | 1 个端点、4 个 deployment |
+| config 挂载点 | `/etc/claude-lb`（配 `CONFIG_PATH`） | `/app/config.yaml`，**`CONFIG_PATH` 已显式设置**（2026-10-18）。此前未设、靠 Dockerfile 的 `WORKDIR` 与挂载点恰好一致 —— 能用但是隐式依赖，`WORKDIR` 一改就断。两侧现在都是显式的，路径不同只是选择 |
 | usage 存储 | `usage_data_dir` + RWO PVC | `usage_storage.type: mysql`，**无 PVC** |
-| copilot-cache 卷 | `secret/claude-lb-copilot-cache`，挂 `/home/app/.config/databricks-claude-lb` | ❌ 未挂载；namespace 里另有 `secret/claude-lb-copilot-auth` 但无卷引用 |
+| copilot-cache 卷 | `secret/claude-lb-copilot-cache`，挂 `/home/app/.config/databricks-claude-lb` | ✅ 已挂载，但 secret 名是 `claude-lb-copilot-auth`（卷名 `copilot-auth-accounts`）。5 个账户中 4 个的 token 来自这里，1 个（`ZenoRewn`）来自上面那个 Secret |
 | 发布策略 | `Recreate`（RWO PVC 所致） | `RollingUpdate` + `maxUnavailable=1` / `maxSurge=0`（等价于先杀后拉，**同样零可用**） |
-| preStop / grace | `sleep 15` / 60s | ❌ 无 preStop / 30s |
+| preStop / grace | ✅ 已对齐（2026-10-18）：`python /app/gateway_lifecycle.py --wait-seconds 45` / 90s。此前示例是裸 `sleep 15` —— 只是等时间，**不落 drain 标记**，`/health/accepting` 不会转为「不接新流量」 | 同左 |
 | PDB / HPA | 无（单副本不需要） | 无 |
 | live 独有 env | — | `COPILOT_STREAM_HIGH_WATERMARK` / `_OVERLOAD_GRACE` / `_DISCONNECT_GRACE` / `_MONITOR_INTERVAL` / `IMG_MAX_COUNT` |
 
-### 收敛步骤（需在有集群网络的机器上执行，动的是认证路径，务必留回滚锚点）
+### 收敛步骤 —— 认证路径部分**已完成（2026-10-18）**
 
-1. **记回滚锚点**：`kubectl -n zeno-apps get deploy claude-lb -o yaml > /tmp/rollback-deploy.yaml`，同时记下当前镜像 digest
-2. **建 Secret**：从 live ConfigMap 提出那 16 个值生成 `claude-lb-secrets`（用 `--from-env-file` 走临时文件后立即 shred，避免值进 shell history）
-3. **核 copilot secret 的 key**（别凭名字猜）：
-   ```bash
-   kubectl -n zeno-apps get secret claude-lb-copilot-auth \
-     -o jsonpath='{range $k,$v := .data}{$k}{"\n"}{end}'
-   ```
-   key 必须是 `copilot-auth-gh-account-1.json`（= ConfigMap 里 endpoint 的 name）。不匹配就按 `deploy/k8s/secret.example.yaml` 重新生成
-4. **换 ConfigMap 为占位符版** + **Deployment 加 `envFrom`**，两者必须**同一次** rollout，中间不能有只改一半的中间态
-5. **验证不能只看 Ready**：`/health/ready` 200 + 启动日志 14 个 endpoint 全载（9 ADB + 4 Azure + 1 Copilot）+ 真实推理各打一次。**缺任何一个 env 会让对应 endpoint 拿到字面量 `${...}` 而静默失败，Ready 仍是绿的**
-6. 顺带把挂载点对齐、挂上 copilot-cache、按需加 preStop
+实际怎么做的、实测了什么、留了哪些边界，见
+[凭据迁 Secret 回执](reviews/2026-10-18-credential-secret-migration/REPORT.md)。与这里
+2026-09-08 写下的计划相比，有四处是执行时才看清的：
+
+1. **必须先上一道代码闸门。** 原计划第 5 步说「缺任何一个 env 会让对应 endpoint 静默失败，
+   Ready 仍是绿的」—— 这是对的，而且比描述的更糟：没有任何一层拒绝空 token，端点照常构建、
+   照常打 `Loaded`、照常进 `/config/effective`。所以先发布 `resolve_credential`（引用解析
+   为空就拒绝启动），它对当时全内联的配置是**行为无变化的空操作**，因此可以单独先发。
+2. **`last-applied-configuration` 注解里是整份明文的副本。** 只换 `data` 不够，凭据仍然可读。
+   用 `kubectl replace`（不写该注解），不是 `apply`。
+3. **变量名两侧都由脚本从一份映射生成，不手敲。** 「任何一个名字拼错就是启动失败」的解法
+   不是小心，是让 config 的 `${X}` 与 Secret 的键名出自同一份 `env-mapping.json`。
+4. **动生产前先跑校验 Pod**：生产同一镜像 + 新 ConfigMap（临时名）+ 新 Secret 的 `envFrom`，
+   跑 `load_config` 并断言无空凭据，退出码 0 才继续。单副本 + `maxSurge:0/maxUnavailable:1`
+   意味着拒绝启动就是停服，所以这一步是关卡不是可选项 —— 与镜像预检同一种性质。
+
+原计划第 4 步要求「换 ConfigMap 与加 `envFrom` 必须同一次 rollout」。执行时因一处命令失误
+变成了两次（先 `envFrom`、后 ConfigMap）。那个中间态是安全的 —— 配置仍全内联，多出的环境
+变量没有任何引用去读 —— 而且这个顺序反而**消除了**原计划里那个窗口：「新配置已就位但
+`envFrom` 还没打上时 Pod 恰好自行重启」会触发闸门而停服。代价是多了一次滚动重启。
+
+**同日补完的收尾（2026-10-18）**：
+
+- live 的 `CONFIG_PATH` 已**显式**设为 `/app/config.yaml`（此前未设，靠 Dockerfile 的
+  `WORKDIR` 与挂载点恰好一致 —— 能用，但 `WORKDIR` 一改就断）。一次滚动重启，端点
+  9/4/1/5 与变更前一致、零 ERROR。挂载路径本身没有改：那是选择而不是缺陷，为它重启
+  单副本服务换不到任何东西。
+- `deploy/k8s/` 示例改用与线上**同一套**命名约定（按端点名生成）、同一个 Secret 名、
+  同样的 `gateway_lifecycle.py` preStop 与 90s grace，并补上**此前完全缺失的
+  `azure_anthropic`（Foundry）段**与 MySQL 账本档。示例此前教的是另一套约定，照抄装出来
+  的网关既少一条 Claude 路径、也拿不到 provider 归因。
+
+**仍然有意保留的差异**：示例是 `usage_data_dir`（JSON 单写者）+ RWO PVC + `Recreate`，
+那是一个合法的简单起点；线上是 MySQL + 无 PVC + `RollingUpdate`。所以
+**整份 apply 示例清单依然会出事** —— 现在的首要理由不再是名字对不上，而是会把 MySQL
+连接配置整段抹掉。
+
+**命名空间里还有一处明文**：`ghost-blog` 的 Deployment 把同一个 MySQL 的密码写成 `env`
+明文值。那是另一个工作负载，本次未动，所以 MySQL 密码在命名空间内**仍然可读**，且轮换
+它现在要两处一起改。
 
 ### 关于「每次发布必然断服」
 
@@ -129,6 +167,8 @@ live 的 `maxUnavailable=1 + maxSurge=0 + replicas=1` 与 repo 的 `Recreate` �
 ACR=myacr  # 你的 Azure Container Registry 名字
 az acr login --name $ACR
 
+# 推荐：python -m operations.build_identity --build-tag <tag> --platform linux/amd64 [--dependency-stage dependencies-offline]
+# 它带齐源码身份参数，/version 才会是 matched；下面的裸 buildx 只会得到 unknown。
 # 构建（多架构推荐：AKS 默认 amd64；如果你用 ARM 节点改 --platform linux/arm64）
 docker buildx build --platform linux/amd64 \
   -t $ACR.azurecr.io/databricks-claude-lb:$(git rev-parse --short HEAD) \
@@ -191,6 +231,86 @@ kubectl create secret generic claude-lb-secrets -n $NS \
 kubectl create secret generic claude-lb-copilot-cache -n $NS \
   --from-file=copilot-auth-gh-account-1.json=$HOME/.config/databricks-claude-lb/copilot-auth-gh-account-1.json
 ```
+
+<a id="panel-password-and-the-controller-role"></a>
+
+#### Dashboard 面板密码：加它之前先看控制器 Role
+
+面板解锁密码有两个来源：**`LB_DASHBOARD_PASSWORD`（env，基线）** 与**存储里的覆盖值**
+（运维在 Dashboard 的「面板密码」页写入，存 PBKDF2 单向验证器）。有覆盖值时它优先；
+覆盖值缺失或策略存储未加载时回落 env；**两者都没有则面板密码登录整体不可用而不是放行**。
+无论哪种来源都要求 ≥12 个**字符**（非字节）。
+
+所以 Secret 仍然是该配的基线，三个理由：
+
+1. 策略存储**只在启动时加载**，所以页内改的密码只对**当前副本**即时生效；其余副本在
+   重启前仍然接受 env 里的那份。扩副本或滚动重启后，Secret 里是什么就以什么为准
+2. 覆盖值被忘记时只能用 LB API Key 解锁后重设（验证器单向、找不回来）—— 有一份 env
+   基线能少一次尴尬
+3. 全新集群第一次打开面板时还没有覆盖值
+
+**页内改完密码请同步更新 Secret，再滚动重启**，否则下次重启会静默回到旧密码。
+
+示例 manifest 用 `envFrom.secretRef` 指向 `claude-lb-secrets`，所以在那条路径上**只需往
+该 Secret 加一个 key**，Deployment 模板不变。
+
+**live 集群（zeno-apps）不是这样**：它没有 `claude-lb-secrets`，`envFrom` 为空，env 秘密
+各自用单独的 `secretKeyRef`（当前只有 `LB_CREDENTIAL_KEY` → `claude-lb-credential-key`）。
+所以那里有两个选择，代价不同：
+
+| 做法 | 要动 Deployment 模板 | 要同步控制器 Role |
+|---|---|---|
+| 把 key 加进既有的 `claude-lb-credential-key` | 加一个 env（`secretKeyRef.name` 不变） | **否** —— 该 Secret 名已在 `resourceNames` 白名单里 |
+| 新建一个 Secret（如 `claude-lb-panel-auth`） | 加一个 env + 新的 `secretKeyRef.name` | **是，必须** |
+
+> **给 Deployment 新增任何 ConfigMap/Secret 引用，都要把该对象名加进
+> `Role/lb-release-controller-target` 的 `secrets`（或 `configmaps`）`resourceNames`。**
+> preflight 的 `_verify_references()` 会逐个读取模板引用的每个对象并比对摘要，漏一个
+> 就是 403 —— 2026-10-14 首轮发布就是这么中止的。而 **`plan` 阶段不会暴露这个问题**，
+> 因为 plan 用的是运维自己的身份，不是控制器的 ServiceAccount。
+>
+> **别凭记忆核这份清单 —— 它可以算出来。** 安装命令里的 `--secret` / `--configmap`
+> 是命令行参数，所以「当次正确的集合」并不留在仓库里；2026-10-19 的发布就是因为
+> 2026-10-18 的凭据迁移加了一个 `envFrom` 而没同步 Role 才在 preflight 403 中止的。
+> 下面这条命令从 live Deployment 推导实际引用，再与 Role 允许的集合比对，**空输出 = 一致**：
+>
+> ```bash
+> kubectl -n YOUR_TARGET_NAMESPACE get deploy YOUR_DEPLOYMENT -o json \
+>   | python3 -c '
+> import sys,json
+> d=json.load(sys.stdin);sp=d["spec"]["template"]["spec"];c=sp["containers"][0]
+> cms=set();secs=set()
+> for v in sp.get("volumes") or []:
+>     if v.get("configMap"):cms.add(v["configMap"]["name"])
+>     if v.get("secret"):secs.add(v["secret"]["secretName"])
+> for e in c.get("env") or []:
+>     f=e.get("valueFrom") or {}
+>     if f.get("secretKeyRef"):secs.add(f["secretKeyRef"]["name"])
+>     if f.get("configMapKeyRef"):cms.add(f["configMapKeyRef"]["name"])
+> for e in c.get("envFrom") or []:
+>     if e.get("secretRef"):secs.add(e["secretRef"]["name"])
+>     if e.get("configMapRef"):cms.add(e["configMapRef"]["name"])
+> print(json.dumps({"configmaps":sorted(cms),"secrets":sorted(secs)}))'
+> ```
+>
+> 把结果与 `kubectl -n YOUR_TARGET_NAMESPACE get role lb-release-controller-target -o json`
+> 里对应规则的 `resourceNames` 逐项对照。**2026-10-19 实测两侧一致**：
+> configmaps `[claude-lb-config]`、secrets
+> `[claude-lb-copilot-auth, claude-lb-credential-key, claude-lb-upstream-credentials]`。
+> 改 Deployment 的引用之后、下一次发布之前跑一遍，比在 preflight 被 403 拦住便宜得多。
+>
+> 查法（`resourceNames` 必须一起打出来，否则 `can-i` 的结果看着自相矛盾）：
+>
+> ```bash
+> kubectl -n zeno-apps get role lb-release-controller-target -o json \
+>   | python3 -c "import json,sys;[print(r.get('resources'), r.get('verbs'), r.get('resourceNames','(unrestricted)')) for r in json.load(sys.stdin)['rules']]"
+> ```
+>
+> 改 Role 用 `kubectl apply`（从它自己的 `last-applied-configuration` 重建后只改那一处），
+> 不要用 JSON patch —— 该对象由 apply 管理，patch 会让 `last-applied` 失配，下一次
+> apply 就把改动吞回去。
+
+未配置或过短时面板登录整体不可用，页面回落到用 LB API Key 解锁，**不会退化为无密码放行**。
 
 ### 3. （可选）把 ConfigMap 的镜像引用替换成你的 ACR
 

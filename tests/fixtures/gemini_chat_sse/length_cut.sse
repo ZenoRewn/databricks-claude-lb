@@ -1,0 +1,6 @@
+data: {"choices": [{"index": 0, "delta": {"content": null, "role": "assistant", "reasoning_text": "**Formulating the Essay Outline**\n\nI'm currently structuring the essay, focusing on the core arguments and ensuring a logical flow. My aim is to develop a robust outline that will guide the writing process, ensuring all key points are covered effectively within the word count.\n\n"}}], "created": 1797567865, "id": "d7Uka-ebIeOemecP8vLh4Ag", "usage": {"completion_tokens": 0, "prompt_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}, "total_tokens": 0}, "model": "gemini-4-neon"}
+
+data: {"choices": [{"finish_reason": "length", "index": 0, "delta": {"content": null, "role": "assistant"}}], "created": 1797567865, "id": "d7Uka-ebIeOemecP8vLh4Ag", "usage": {"completion_tokens": 40, "prompt_tokens": 43, "prompt_tokens_details": {"cached_tokens": 0}, "total_tokens": 83, "reasoning_tokens": 40}, "model": "gemini-4-neon"}
+
+data: [DONE]
+

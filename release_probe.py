@@ -9,7 +9,6 @@ import re
 import ssl
 import tempfile
 import time
-import uuid
 
 import httpx
 import yaml
@@ -32,7 +31,7 @@ async def image_check(hashes):
     import main
     if 'Dashboard unavailable' in main.DASHBOARD_HTML or not main.DASHBOARD_HTML.rstrip().endswith('</html>'):
         raise ValueError('dashboard_incomplete')
-    cfg=configuration();clients=[]
+    configuration();clients=[]  # 只为校验 config 能解析成 dict，结果由 load_config 另取
     try:
         db,az,cp,storage=main.load_config(os.getenv('CONFIG_PATH','/app/config.yaml'));clients=[db,az,cp]
         if not any(p and p.load_balancer.endpoints for p in clients):raise ValueError('no_configured_routes')
@@ -68,6 +67,42 @@ async def check_schema(storage):
             schema['unique_indexes']=indexes
             await cur.execute("SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='usage_batch_ledger' AND INDEX_NAME='usage_batch_event_date' ORDER BY SEQ_IN_INDEX")
             schema['event_date_index']=[row[0] for row in await cur.fetchall()]
+            # Authorisation data deserves the same drift check, but the table is
+            # created lazily on first use, so it is absent before the release
+            # that introduces it. Validate its shape only once it exists —
+            # requiring it here would block that very first release.
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='api_key_policy'")
+            schema['policy_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='api_key_policy' AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")
+            policy_indexes={}
+            for index,column in await cur.fetchall():policy_indexes.setdefault(index,[]).append(column)
+            schema['policy_unique_indexes']=policy_indexes
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='copilot_account_policy'")
+            schema['account_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_provider_preference'")
+            schema['routing_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_copilot_account'")
+            schema['model_account_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_copilot_account' AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")
+            model_account_indexes={}
+            for index,column in await cur.fetchall():model_account_indexes.setdefault(index,[]).append(column)
+            schema['model_account_unique_indexes']=model_account_indexes
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='panel_password'")
+            schema['panel_password_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='panel_password' AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")
+            panel_indexes={}
+            for index,column in await cur.fetchall():panel_indexes.setdefault(index,[]).append(column)
+            schema['panel_password_unique_indexes']=panel_indexes
+            await cur.execute("SELECT COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='provider_credential'")
+            schema['credential_columns']={row[0]:list(row[1:]) for row in await cur.fetchall()}
+            await cur.execute("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='provider_credential' AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")
+            cred_indexes={}
+            for index,column in await cur.fetchall():cred_indexes.setdefault(index,[]).append(column)
+            schema['credential_unique_indexes']=cred_indexes
+            await cur.execute("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='copilot_account_policy' AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")
+            account_indexes={}
+            for index,column in await cur.fetchall():account_indexes.setdefault(index,[]).append(column)
+            schema['account_unique_indexes']=account_indexes
             validate_schema(schema)
     finally:conn.close()
 
@@ -79,11 +114,67 @@ def validate_schema(schema):
               'created_at':['timestamp','NO',None,None,6]}
     if any(schema['ledger_columns'].get(name)!=value for name,value in expected.items()):raise ValueError('usage_schema_columns_mismatch')
     expected={**{name:['bigint','NO',None] for name in ('input_tokens','output_tokens','cache_creation_tokens','cache_read_tokens')},
-              **{name:['int','NO',None] for name in ('requests','errors')},'date':['date','NO',None],'model':['varchar','NO',128]}
+              **{name:['int','NO',None] for name in ('requests','errors')},'date':['date','NO',None],'model':['varchar','NO',128],
+              # Attribution is required, not optional: this build's INSERT names
+              # the column, and `claude-opus-5` is spelled identically by GHCP
+              # and Foundry, so the model name alone cannot separate their
+              # tariffs. A pre-migration table must therefore fail the gate.
+              'provider':['varchar','NO',32]}
     if any(schema['daily_columns'].get(name)!=value for name,value in expected.items()):raise ValueError('daily_schema_columns_mismatch')
-    if schema['unique_indexes']!={'usage_batch_ledger':{'PRIMARY':['batch_id']},'usage_daily':{'PRIMARY':['date','model']}}:
+    if schema['unique_indexes']!={'usage_batch_ledger':{'PRIMARY':['batch_id']},'usage_daily':{'PRIMARY':['date','model','provider']}}:
         raise ValueError('usage_schema_unique_keys_mismatch')
     if schema['event_date_index']!=['event_date']:raise ValueError('usage_schema_retention_index_missing')
+    # Absent is accepted (pre-introduction); present must match exactly. A
+    # tenant column that silently widened or lost its primary key would change
+    # which allow-list a request resolves to.
+    if schema.get('policy_columns'):
+        expected={'tenant':['varchar','NO',190],'providers':['varchar','NO',255],
+                  'updated_at':['timestamp','NO',None]}
+        if schema['policy_columns']!=expected:raise ValueError('policy_schema_columns_mismatch')
+        if schema.get('policy_unique_indexes')!={'PRIMARY':['tenant']}:
+            raise ValueError('policy_schema_unique_keys_mismatch')
+    # Same absent-is-accepted rule: the account table is also created lazily.
+    if schema.get('account_columns'):
+        expected={'account':['varchar','NO',190],'enabled':['tinyint','YES',None],
+                  'allowed_models':['text','YES',65535],'capability':['text','YES',65535],
+                  'capability_at':['timestamp','YES',None],'updated_at':['timestamp','NO',None]}
+        if schema['account_columns']!=expected:raise ValueError('account_schema_columns_mismatch')
+        if schema.get('account_unique_indexes')!={'PRIMARY':['account']}:
+            raise ValueError('account_schema_unique_keys_mismatch')
+    if schema.get('routing_columns'):
+        expected={'model':['varchar','NO',190],'providers':['varchar','NO',255],
+                  'updated_at':['timestamp','NO',None]}
+        if schema['routing_columns']!=expected:raise ValueError('routing_schema_columns_mismatch')
+    # Its own table rather than a column above, because model_provider_preference
+    # already exists in production. A lost primary key here would let two rows
+    # claim the same model and make the account limit depend on row order.
+    if schema.get('model_account_columns'):
+        expected={'model':['varchar','NO',190],'accounts':['text','NO',65535],
+                  'updated_at':['timestamp','NO',None]}
+        if schema['model_account_columns']!=expected:raise ValueError('model_account_schema_columns_mismatch')
+        if schema.get('model_account_unique_indexes')!={'PRIMARY':['model']}:
+            raise ValueError('model_account_schema_unique_keys_mismatch')
+    # One row pinned to id 1, holding a one-way verifier (never the password and
+    # never recoverable ciphertext). A lost primary key would let two rows exist
+    # and make which verifier wins depend on row order — i.e. which password
+    # opens the panel.
+    if schema.get('panel_password_columns'):
+        expected={'id':['tinyint','NO',None],'verifier':['varchar','NO',255],
+                  'updated_at':['timestamp','NO',None]}
+        if schema['panel_password_columns']!=expected:raise ValueError('panel_password_schema_columns_mismatch')
+        if schema.get('panel_password_unique_indexes')!={'PRIMARY':['id']}:
+            raise ValueError('panel_password_schema_unique_keys_mismatch')
+    # Credential rows hold sealed upstream secrets; a silently widened column or a
+    # lost primary key would change which record a request resolves to.
+    if schema.get('credential_columns'):
+        expected={'provider':['varchar','NO',32],'account':['varchar','NO',190],
+                  'sealed':['text','NO',65535],'key_fingerprint':['char','NO',12],
+                  'secret_fingerprint':['char','NO',12],'meta':['text','YES',65535],
+                  'validated_at':['timestamp','YES',None],'validation':['text','YES',65535],
+                  'updated_at':['timestamp','NO',None]}
+        if schema['credential_columns']!=expected:raise ValueError('credential_schema_columns_mismatch')
+        if schema.get('credential_unique_indexes')!={'PRIMARY':['provider','account']}:
+            raise ValueError('credential_schema_unique_keys_mismatch')
 
 
 def success_payload(payload,api):

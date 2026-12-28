@@ -12,14 +12,45 @@
 # LB_MODEL_CAPABILITIES_PATH                 # 可选本地 JSON；参见 model-capabilities.example.json
 # 新监控契约显式请求 /metrics?schema=lb-metrics-v3，默认仍为 v2。
 # 当前行为与采用步骤：docs/OBSERVABILITY_AND_CONTEXT.md
+# GHCP 原生 Responses 流式 message ID 兼容开关（环境变量，启动时读取）：
+# COPILOT_RESPONSES_ITEM_ID_MODE=off          # off/observe/stabilize；默认 off
+# COPILOT_RESPONSES_ITEM_ID_MODELS=           # 逗号分隔的精确模型 allowlist；空=不启用任何模型
+# COPILOT_STRIP_INPUT_ITEM_IDS=true          # stabilize 的必要前提；保留既有默认值
+# 例如先在已授权测试环境 observe + 精确模型；协议与禁用方式见 docs/STREAM_PROTOCOL.md。
 
 load_balancer:
   strategy: least_requests        # 负载均衡策略: least_requests, round_robin, random
   circuit_breaker_threshold: 5    # 连续错误次数达到此值后触发熔断
   circuit_breaker_timeout: 60     # 熔断恢复超时（秒）
 
+# 上游凭据也可以由运维在 Dashboard / /admin/credentials 录入，不必写进本文件。
+# 录入的凭据以 AES-256-GCM 封装后存入用量库，密钥取自环境变量 LB_CREDENTIAL_KEY
+# （base64 32 字节，留在 K8s Secret 里、不入库）。未配该密钥时录入功能返回 503，
+# 不会退化为存明文。录入后需一次滚动重启才生效 —— 端点在启动时统一构建。
+# 详见 docs/CONFIGURATION.md 的「录入上游凭据」。
+
+# Dashboard「密钥与渠道」页的解锁密码取自环境变量 LB_DASHBOARD_PASSWORD
+# （≥12 字符，同样留在 Secret 里）。它换到一个 HttpOnly 会话 cookie，所以页面脚本
+# 不持有任何凭据。未配置或过短时面板登录整体不可用（回落到用 LB API Key 解锁），
+# 绝不退化为无密码放行。故意不进 LB_SETTINGS —— /config/effective 会把整个 settings
+# 返回给任何持有效 key 的调用方。详见 docs/CONFIGURATION.md 的「解锁契约」。
+
 auth:
   api_key: your-api-key-here      # 客户端认证密钥，Claude Code 需要使用此密钥
+  # 多租户密钥（与上面的单 api_key 可共存）。租户名用作 metrics label、
+  # 结构化日志字段，以及渠道限制的主键。
+  # api_keys:
+  #   default: ${LB_KEY_DEFAULT}
+  #   team-a: ${LB_KEY_TEAM_A}
+  #
+  # 每个密钥可用的后端渠道（allowlist）**不在这里配置** —— 它存在用量存储里，
+  # 通过 Dashboard「密钥与渠道」页或 PUT /admin/api-keys/{tenant}/providers 设置，
+  # 立即生效并跨重启保留。未设置的租户默认允许全部渠道。
+  # 渠道 id：databricks(ADB) / copilot(GHCP) / azure_openai(Foundry)。
+  #
+  # 轮换密钥：在本文件或 ${ENV} 源头替换后，调 POST /admin/api-keys/reload
+  # 让网关重读，无需重启 Pod。网关不生成也不存储客户端密钥。注意 ${ENV}
+  # 形式的值取自进程环境，改文件不会改变它们，仍需滚动重启。
 
 endpoints:
   # Databricks Workspace 端点配置
@@ -32,6 +63,8 @@ endpoints:
     # 可选模型白名单，使用转换后的 Databricks 原生模型名。
     # 缺省/空列表保留旧的通配路由；列表是路由配置，不是上游能力验证证明。
     # models: [databricks-claude-opus-5, databricks-claude-sonnet-5]
+    # 只经 Unity Gateway 提供的模型（按工作区核验后逐端点声明；没声明就不是候选）。
+    # unity_gateway_models: [databricks-claude-opus-5-6, databricks-claude-sonnet-5-6]
 
   - name: workspace-2
     api_base: https://adb-yyyyyyyyyyyy.yy.azuredatabricks.net/serving-endpoints
@@ -43,6 +76,35 @@ endpoints:
   #   api_base: https://adb-zzzzzzzzzzzz.zz.azuredatabricks.net/serving-endpoints
   #   token: ${DATABRICKS_TOKEN_3}
   #   weight: 1
+
+# per-model 路由基线（可选）
+#
+# 工作台「路由规则」页写的规则存在策略库（用量存储）里，是叠在这一段之上的
+# overlay。这一段是**基线**：overlay 缺失或未加载时回落到它，没写才回落默认顺序。
+# 形状与 PUT /admin/model-routing/{model} 的请求体一致，面板上读到的规则可以原样抄。
+#
+# 为什么需要它：策略库不可达时（例如 MySQL 停机），按降级规则会回落基线，而基线
+# 过去是硬编码的默认顺序 —— 于是每次发布都像「自定义路由策略被清空」。写在这里的
+# 规则跟着 ConfigMap 走，与数据库是否可达无关。
+#
+# **写错会拒绝启动**：provider id 拼错、段名拼错、同一个模型两种拼法各写一条，都只是
+# 静默无效而没有任何症状，所以在加载期就拒绝（与 ${ENV} 引用同一个判断）。
+#
+# model_routing:
+#   claude-opus-5-5:                  # 三种拼法任选其一，按模型身份匹配
+#     providers: [copilot, databricks]   # 顺序即偏好；只重排不筛除，fallback 保留
+#     copilot_accounts: [acct-a]         # 限定到这些 GHCP 账户；省略 = 不限定
+#   gpt-6-astra:
+#     providers: [azure_openai]
+
+# Codex 模型选择器可见性（可选）。Codex App 只能选 /models 的 `models` 数组里显式
+# 列出的条目，默认只有 codex_models.json 种子 ∩ 可路由模型。工作台「Codex 模型」页
+# 写的规则是叠在这一段之上的 overlay。写错（种子外模型没给模板、模板不是种子 slug、
+# 给 Claude 写规则）会拒绝启动。规则只能在可路由集合内挑，没有 Responses 入口的模型进不去。
+#
+# codex_models:
+#   gpt-6.1-sol: {shown: false}                          # 隐藏种子条目
+#   grok-4.7: {shown: true, template: gpt-6.2-sol}       # 种子外：元数据推断自模板
 
 # Token 用量数据持久化（可选）
 # 方式 1: JSON 文件（默认）
@@ -88,7 +150,9 @@ endpoints:
 
 # GitHub Copilot 端点配置（可选）
 # 与 Azure OpenAI 共享 /v1/chat/completions 与 /v1/responses 路由：
-#   - claude-* 模型 → Databricks（永远不会走 Copilot/Azure）
+#   - claude-* 模型 → 默认只走 Databricks。例外是逐模型 opt-in：用
+#     PUT /admin/model-routing/{model} 给某个 claude 模型配指向 copilot 的优先序，
+#     该模型即在 OpenAI 风格入口放行。/v1/messages 仍然只走 Databricks。
 #   - 其他模型 → Copilot 优先，模型不支持/全部熔断 → fallback 到 Azure OpenAI
 #   - /v1/models 会列出 Azure deployments、显式 Copilot models；models: [] 通配时使用内置常用模型目录
 #   - gpt-5.5/gpt-5.6-*/gpt-5-codex 等 Responses-only 模型如从 /v1/chat/completions 进入，会 buffered 转到 /v1/responses
@@ -101,6 +165,35 @@ endpoints:
 #
 # Short-lived Copilot session token 自动从 long-lived token 交换并内存缓存，过期前 60s 自动刷新。
 #
+# Microsoft Foundry 的 Anthropic 面（可选）—— Claude 的第三条路径。
+# 与下面 azure_openai 是**同一个 Foundry 资源的两个面**：这里说 Anthropic Messages
+# （`{api_base}/anthropic/v1/messages`），azure_openai 说 Azure OpenAI 形状。
+# 两者分开成独立 provider，因为协议、鉴权头、模型 id 与计费单位都不同。
+#
+# azure_anthropic:
+#   load_balancer:                  # 可选，不填则继承全局 load_balancer
+#     circuit_breaker_threshold: 5
+#     circuit_breaker_timeout: 60
+#   endpoints:
+#     - name: eastus2-foundry
+#       api_base: ${CLAUDE_EASTUS2_FOUNDRY_MODEL_ENDPOINT}   # 资源根，不带路径
+#       api_key: ${CLAUDE_EASTUS2_FOUNDRY_MODEL_KEY}
+#       # deployments = 该资源上**实际存在**的 deployment 名，充当按模型选端点的门控。
+#       # Foundry 没有 Models API（`GET /anthropic/v1/models` 实测 401），所以可用模型
+#       # 只能这样由运维声明；写了不存在的名字会在请求时拿到 404 DeploymentNotFound。
+#       deployments: [claude-opus-5-5, claude-opus-5, claude-sonnet-5-5, claude-haiku-5-5]
+#       weight: 1
+#       # auth_style 默认 x-api-key。**不要用 api-key** —— 官方文档列了它，但实测回 401。
+#       # auth_style: x-api-key
+#       # anthropic_version: "2023-06-01"
+#
+#   模型 id 注意：Foundry 用**短横**（claude-opus-5-5），GHCP 用**点号**
+#   （claude-opus-5.5），ADB 带前缀（databricks-claude-opus-5-5）。跨路径回落时由
+#   claude_model_identity 自动改写，但这里的 deployments 必须写 Foundry 的拼法。
+#
+#   计价：Foundry 按 Azure Marketplace 的 CCU 计量，既不是 Anthropic 公开 API 价也不是
+#   GHCP 分档价。网关据此把它的费用报为**未知**而不是套用错表（见 CLAUDE.md 不变量）。
+
 # github_copilot:
 #   load_balancer:                    # 可选，不填则继承全局 load_balancer
 #     strategy: least_requests
@@ -112,7 +205,27 @@ endpoints:
 #       weight: 1
 #       models: []                    # 空 = 接受所有模型；填了就只服务列表内模型
 #       # api_types: [responses]       # 可选；不填兼容 responses+chat；显式空/无效列表启动失败
+#       # enabled: false               # 可选，默认 true。false = 部署但不投入服务
 #     # - name: gh-account-2
 #     #   github_token: ${GITHUB_COPILOT_TOKEN_2}
 #     #   weight: 1
 #     #   models: [gpt-5, gpt-5.1, claude-opus-4.7]
+#     # - name: gh-account-3           # 先落地、以后在 Dashboard 启用的写法
+#     #   enabled: false
+#
+#   多账户要点：
+#   - name 与 device-flow 缓存文件名对应（copilot-auth-<name>.json）。只写 name、
+#     不写 github_token 时自动从缓存解析，凭据不进配置，且 token_source 为 file，
+#     可被 /admin/copilot/reload 重读（写死明文的 literal 不行）。
+#   - **不同 SKU 的账户模型集合会互缺**。实测 enterprise seat 有 gpt-5.4/5.5/5.6-luna
+#     而 business seat 没有；business seat 有 gpt-6-astra/kimi-k3 而 enterprise 没有。
+#     多账户时按 models: [] 通配会让请求有概率落到缺该模型的账户上失败，务必限定。
+#   - 启用开关与「按账户勾选允许模型」在 Dashboard 的「密钥与渠道」页设置，存在
+#     用量存储里，立即生效并跨重启保留；勾选只能在向上游发现的 capability 内。
+#     未设置时按此处的 models 与 enabled 处理。详见 docs/CONFIGURATION.md。
+#   - **enabled: false = 部署但不投入服务。** 端点照常加载、在 Dashboard 可见可操作，
+#     但在被显式启用前不进任何候选集。token 来自只读 Secret 挂载、端点只在启动时
+#     构建，所以不写进配置就没有可供 Dashboard 操作的对象 —— 这是账户唯一的
+#     「先落地、确认后再启用」途径。启用一次后由存储接管，配置的声明不再回压。
+#     存储不可用时保持此处声明的初始态（不 fail-open）：从没启用过的账户放行
+#     不是「恢复既有行为」，而是把一个按设计不该接流量的账户推上线。
