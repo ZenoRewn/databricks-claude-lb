@@ -2953,7 +2953,7 @@ def _account_terminal_http_error(instance,endpoint,model,start_time,api_type,res
         _account_assessed_usage(instance,endpoint,model,time.time()-start_time,api_type,'failed',usage)
 
 
-def _buffered_result(instance, endpoint, response, model, api_type, start_time, response_headers=None):
+def _buffered_result(instance, endpoint, response, model, api_type, start_time, response_headers=None, upstream_model=None):
     try:
         payload = decode_json_response(response)
     except (ValueError, UnicodeError):
@@ -2975,6 +2975,8 @@ def _buffered_result(instance, endpoint, response, model, api_type, start_time, 
             detail['error'].update(code='invalid_upstream_response',reason='invalid_protocol')
             note_reason('invalid_protocol')
         raise _SemanticResponseError(detail,neutral=assessment.neutral)
+    if upstream_model and payload.get('model') == upstream_model:
+        payload['model'] = model  # 遥测已在上面记下上游自报名；对外与经典路径同名
     result = JSONResponse(content=payload,status_code=response.status_code,headers=response_headers)
     result.lb_assessment = assessment
     return result
@@ -3479,6 +3481,15 @@ def _unity_gateway_model(endpoint, model) -> Optional[str]:
     if model in (getattr(endpoint, 'unity_gateway_models', None) or ()):
         return 'system.ai.' + model.removeprefix('databricks-')
     return None
+
+
+def _restore_reported_model(frame: bytes, endpoint, model) -> bytes:
+    """把 `message_start` 帧里的 `system.ai.claude-*` 换回 `databricks-claude-*`。
+
+    经典路径报的就是后者，同一个模型不该因为走哪条路径而换名字。只替换我们自己换上去的
+    那个完整带引号的值，其余字节原样；调用方只对 `message_start` 调用它。"""
+    native = _unity_gateway_model(endpoint, model)
+    return frame.replace(f'"{native}"'.encode(), f'"{model}"'.encode(), 1) if native else frame
 
 
 class LoadBalancer:
@@ -4366,7 +4377,8 @@ class ClaudeProxy:
                                         model=model, endpoint=endpoint.name)
         response.raise_for_status()
 
-        return _buffered_result(self,endpoint,response,model,'messages',start_time,effort_response_headers(body))
+        return _buffered_result(self,endpoint,response,model,'messages',start_time,effort_response_headers(body),
+                                upstream_model=_unity_gateway_model(endpoint, model))
 
     async def _stream_request(self, endpoint, url, body, headers, max_retries: int = 3, model: str = "unknown", start_time: float = 0, attempt_lease=None,
                                 request_id: Optional[str] = None) -> StreamingResponse:
@@ -4485,6 +4497,8 @@ class ClaudeProxy:
                                 continue
                             sent_any_content = True
                             observation.observe(frame)
+                            if observation.last_event == 'message_start':
+                                frame = _restore_reported_model(frame, current_endpoint, model)
                             if observation.terminal:
                                 success = observation.outcome == "completed"
                                 await end_current_request(success=success, is_client_error=observation.neutral or observation.outcome == "incomplete")
