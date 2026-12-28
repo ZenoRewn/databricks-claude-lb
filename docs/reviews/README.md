@@ -6,6 +6,7 @@ Author: Zeno Ren
 
 | 日期 | 范围 | 入口 |
 |---|---|---|
+| 2026-12-28 | **AKS 发布** `c9d5a15`：Unity Gateway 响应的 `model` 统一为 `databricks-claude-*`；流式 failover（文本、工具、thinking）与 `ZenoRewn` 四个新模型实测 | [发布回执](2026-12-28-unity-gateway-response-model/REPORT.md) |
 | 2026-12-28 | **AKS 发布** `d353f07`：ADB 经 Unity Gateway 接管 Claude 5.6（八个工作区，eastus 除外），并修复 GHCP 熔断从不转 ADB 的白名单错误；GHCP 图像计价；`gpt-6.3-astra` 换官方 Codex 元数据；只配 Copilot 时就绪检查误报（PR #29）；astra 基线改为 `ZenoRewn` | [发布回执](2026-12-28-adb-unity-gateway-failover/REPORT.md) |
 | 2026-12-22 | **AKS 发布** `a36a83c`：GHCP Claude Opus/Sonnet 5.6 接入（ADB 仅 Unity Gateway 且未开放）；九个 ADB PAT 同时失效，改用 workload identity（`auth: aad`）；价格基线轮换到 12-22 | [发布回执](2026-12-22-claude-5-6-adb-entra/REPORT.md) |
 | 2026-12-18 | **AKS 发布** `90d6616`：会话中途从 Gemini 切到 grok 时，桥写入的 `lbchat1:` reasoning opaque 被回放给 grok 导致 400；原生兼容路径剥离该字段 | [发布回执（追加节）](2026-12-18-codex-app-request-compat/REPORT.md) |
