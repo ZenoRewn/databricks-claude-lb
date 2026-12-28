@@ -31,6 +31,12 @@ _OVERRIDES = {
     "default_service_tier": None,
 }
 
+# 同一条规则作用在列表里的单个成员上：官方条目声明、但经网关不可用的值。
+# `persistent`：App 0.180 把它发成 `effort: "disabled"`，GHCP 只认 none–max（2026-12-28 实测）；
+# 旧客户端的档位枚举也不认识它。`audio`：没有任何已核验的音频输入路径。
+_UNSUPPORTED_EFFORTS = {"persistent"}
+_UNSUPPORTED_MODALITIES = {"audio"}
+
 
 @lru_cache(maxsize=1)
 def _seed() -> dict:
@@ -157,6 +163,9 @@ def _entry(model, template):
         entry["display_name"] = model
         entry["description"] = f"{model} (metadata inferred from {template})"
     entry.update(copy.deepcopy(_OVERRIDES))
+    entry["supported_reasoning_levels"] = [
+        level for level in entry["supported_reasoning_levels"] if level["effort"] not in _UNSUPPORTED_EFFORTS]
+    entry["input_modalities"] = [m for m in entry["input_modalities"] if m not in _UNSUPPORTED_MODALITIES]
     return entry
 
 

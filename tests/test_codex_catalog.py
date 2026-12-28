@@ -88,9 +88,20 @@ if __name__ == "__main__":
 
 class Gpt63AstraTests(unittest.TestCase):
     """2026-12-12：GHCP 上线 gpt-6.3-astra（仅 Responses、business seat），
-    Codex 0.176 内置目录还没有它，种子由 gpt-6.2-astra 派生。"""
+    Codex 0.176 内置目录还没有它，种子先由 gpt-6.2-astra 派生；2026-12-28 换成
+    Codex App 0.180 内置目录的官方内容。"""
 
-    def test_seed_has_derived_entry(self):
+    def test_official_entry_minus_what_the_gateway_cannot_serve(self):
+        seed = codex_catalog._seed()["gpt-6.3-astra"]
+        self.assertIn("persistent", [l["effort"] for l in seed["supported_reasoning_levels"]])
+        self.assertIn("audio", seed["input_modalities"])
+        (entry,) = codex_catalog.build({"gpt-6.3-astra"}, "0.180.0")
+        self.assertEqual(entry["description"], "Our most capable and intuitive model.")
+        self.assertEqual([l["effort"] for l in entry["supported_reasoning_levels"]],
+                         ["low", "medium", "high", "xhigh", "max", "ultra"])
+        self.assertEqual(entry["input_modalities"], ["text", "image"])
+
+    def test_seed_has_entry(self):
         (entry,) = codex_catalog.build({"gpt-6.3-astra"}, "0.176.0")
         self.assertEqual(entry["slug"], "gpt-6.3-astra")
         self.assertEqual(entry["display_name"], "GPT-6.3-Astra")

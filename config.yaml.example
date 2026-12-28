@@ -63,6 +63,8 @@ endpoints:
     # 可选模型白名单，使用转换后的 Databricks 原生模型名。
     # 缺省/空列表保留旧的通配路由；列表是路由配置，不是上游能力验证证明。
     # models: [databricks-claude-opus-5, databricks-claude-sonnet-5]
+    # 只经 Unity Gateway 提供的模型（按工作区核验后逐端点声明；没声明就不是候选）。
+    # unity_gateway_models: [databricks-claude-opus-5-6, databricks-claude-sonnet-5-6]
 
   - name: workspace-2
     api_base: https://adb-yyyyyyyyyyyy.yy.azuredatabricks.net/serving-endpoints

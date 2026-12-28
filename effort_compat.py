@@ -6,6 +6,9 @@
 EFFORT_CAPABLE_MODELS = (
     "databricks-claude-opus-5",
     "databricks-claude-opus-5-5",
+    # 2026-12-28 经 Unity Gateway 实测：合法档位 200，非法值被上游按枚举拒绝。
+    "databricks-claude-opus-5-6",
+    "databricks-claude-sonnet-5-6",
 )
 
 

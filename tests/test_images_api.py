@@ -56,7 +56,7 @@ class AssessmentTests(unittest.TestCase):
     def test_data_with_usage_is_completed(self):
         result = assess_json(RESULT, 'images')
         self.assertEqual(result.outcome, 'completed')
-        self.assertEqual(result.usage, {'input_tokens': 12, 'output_tokens': 196})
+        self.assertEqual((result.usage['input_tokens'], result.usage['output_tokens']), (12, 196))
 
     def test_missing_or_empty_data_is_invalid_protocol(self):
         for payload in ({'created': 1}, {'data': []}, {'data': 'x'}):
@@ -400,6 +400,47 @@ class PricingTests(unittest.TestCase):
         # cannot split them, so the estimate must stay unknown rather than 0.
         self.assertIsNone(main.get_model_pricing(GH_MODEL))
         self.assertIsNone(main.calculate_cost(GH_MODEL, 12, 196))
+
+    def _record(self, usage):
+        import copilot_pricing
+        import response_semantics
+        got = response_semantics.reported_usage({'usage': usage}, 'images')
+        stats = {'requests': 1}
+        copilot_pricing.record_estimate(
+            stats, GH_MODEL, got['input_tokens'], got['output_tokens'], 0, got.get('cache_read_tokens', 0),
+            None, (got.get('image_input_tokens'), got.get('image_output_tokens')))
+        return copilot_pricing.cost_view(stats)
+
+    def test_estimate_matches_what_the_upstream_itself_billed(self):
+        # Two live calls, 2026-12-28; `copilot_usage.total_nano_aiu` / 1e9 = AI credits.
+        for text, image, out, nano_aiu in ((11, 0, 196, 593500000), (20, 1024, 229, 1516200000)):
+            view = self._record({
+                'input_tokens': text + image, 'output_tokens': out,
+                'input_tokens_details': {'text_tokens': text, 'image_tokens': image},
+                'output_tokens_details': {'text_tokens': 0, 'image_tokens': out}})
+            self.assertEqual(view['pricing_status'], 'complete')
+            self.assertAlmostEqual(view['estimated_ai_credits'], nano_aiu / 1e9, places=6)
+
+    def test_without_the_split_it_stays_unknown(self):
+        self.assertEqual(self._record({'input_tokens': 11, 'output_tokens': 196})['pricing_status'], 'unknown')
+
+    def test_history_quotes_bounds_because_the_ledger_has_no_split(self):
+        row = main.historical_model_cost(GH_MODEL, {
+            'input_tokens': 1044, 'output_tokens': 229, 'cache_creation_tokens': 0,
+            'cache_read_tokens': 0, 'requests': 1})
+        self.assertAlmostEqual(row['estimated_cost_min_usd'], (1044 * 5 + 229 * 30) / 1e6)
+        self.assertAlmostEqual(row['estimated_cost_max_usd'], (1044 * 8 + 229 * 30) / 1e6)
+        self.assertIsNone(row['estimated_cost_usd'])
+
+    def test_a_real_image_response_is_priced_through_the_shared_accounting(self):
+        proxy = main.CopilotProxy(main.LoadBalancer([main.CopilotEndpoint(name='a', github_token='t')]), 'k')
+        ep = proxy.load_balancer.endpoints[0]
+        usage = {'input_tokens': 11, 'output_tokens': 196, 'image_input_tokens': 0, 'image_output_tokens': 196}
+        with patch.object(main, 'usage_store') as store:
+            main._account_assessed_usage(proxy, ep, GH_MODEL, 1.0, 'images', 'completed', usage)
+        self.assertEqual(ep.usage_record_errors, 0)
+        self.assertAlmostEqual(main.copilot_cost_view(ep.model_stats[GH_MODEL])['estimated_cost_usd'], 0.005935)
+        self.assertEqual(sorted(store.record.call_args.kwargs['usage_fields']), ['input_tokens', 'output_tokens'])
 
 
 if __name__ == '__main__':

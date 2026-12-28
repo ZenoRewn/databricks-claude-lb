@@ -64,6 +64,11 @@ MODELS = {
     'grok-4.7': _rates(2,6,0.5),
     'kimi-k3.1-pro': _rates(2,10,0.2),
 }
+# 图像生成模型按三种 token 计价，不能塞进上面的 input/output 两列。
+IMAGE_MODELS = {
+    'gpt-image-2.5-flare': {'text_input': 5.0, 'cached_text_input': 1.25, 'image_input': 8.0,
+                            'cached_image_input': 2.0, 'image_output': 30.0},
+}
 LONG_CONTEXT = {
     'gpt-5.6-luna': (200000,_rates(0.4,1.8,0.04,0.5)),
     'gpt-5.6-sol': (272000,_rates(8,30,0.8,10)),
@@ -128,6 +133,49 @@ def estimate_request(model,input_tokens,output_tokens,cache_creation_tokens=0,ca
     return {**pricing,'estimated_cost_usd':cost,'estimated_ai_credits':cost/AI_CREDIT_USD}
 
 
+def _image_rates(model):
+    return (_active['image_models'] if _active else IMAGE_MODELS).get(_image_key(model))
+
+
+def _image_key(model):
+    return model.strip().lower() if isinstance(model, str) else ''
+
+
+def estimate_image_request(model, input_tokens, output_tokens, image_input, image_output, cached=0):
+    """One image call. Needs the text/image split; None rather than a guess.
+
+    Upstream has reported no cached tokens so far, and does not say whether they
+    would be text or image, so a cached call stays unknown. All-image output is
+    the only published output tariff.
+    """
+    rates = _image_rates(model)
+    if (rates is None or cached or type(image_input) is not int or type(image_output) is not int
+            or not 0 <= image_input <= input_tokens or image_output != output_tokens):
+        return None
+    cost = ((input_tokens - image_input) * rates['text_input'] + image_input * rates['image_input']
+            + image_output * rates['image_output']) / 1000000
+    return {'tier': 'default', 'estimated_cost_usd': cost}
+
+
+def _image_history_reference(rates, stats, unknown):
+    """The daily ledger has no text/image split, so quote bounds, not a point."""
+    keys = ('input_tokens', 'output_tokens', 'cache_creation_tokens', 'cache_read_tokens')
+    inp, out, written, cached = (stats.get(k, 0) for k in keys)
+    requests = stats.get('requests', 0)
+    if (not {'input_tokens', 'output_tokens'}.issubset(stats)
+            or not all(type(v) is int and 0 <= v < 2**63 for v in (inp, out, written, cached, requests))
+            or (not requests and any((inp, out, written, cached))) or written or cached > inp):
+        return {**unknown, 'pricing_reason': 'invalid_usage_totals'}
+    lower, upper = (((inp - cached) * rates[f'{kind}_input'] + cached * rates[f'cached_{kind}_input']
+                     + out * rates['image_output']) / 1000000 for kind in ('text', 'image'))
+    return {**unknown, 'pricing_status': 'complete', 'pricing_input_basis': 'inclusive_input',
+            'estimated_cost_usd': lower if lower == upper else None,
+            'estimated_cost_min_usd': lower, 'estimated_cost_max_usd': upper,
+            'estimate_kind': 'range' if lower != upper else 'point',
+            'pricing_checked_on': _active['checked_on'] if _active else CHECKED_ON,
+            'pricing_reason': 'image_text_split_unknown'}
+
+
 def estimate_history_reference(model, stats, *, at=None, basis='inclusive_input'):
     """Current-rate reference for a day's totals, not a past invoice.
 
@@ -153,11 +201,14 @@ def estimate_history_reference(model, stats, *, at=None, basis='inclusive_input'
     subtracting would have given a negative input of -1,249,528.
     """
     aliases = _active['aliases'] if _active else ALIASES
-    if _normalize(model) not in aliases:
+    image_rates = _image_rates(model)
+    if _normalize(model) not in aliases and image_rates is None:
         return None
     unknown = {'pricing_status': 'unknown', 'estimated_cost_usd': None,
                'estimated_cost_min_usd': None, 'estimated_cost_max_usd': None,
                'pricing_basis': 'current_copilot_reference', 'pricing_source_url': SOURCE_URL}
+    if image_rates is not None:
+        return _image_history_reference(image_rates, stats, unknown)
     counts = tuple(stats.get(k, 0) for k in ('input_tokens', 'output_tokens', 'cache_creation_tokens', 'cache_read_tokens'))
     requests = stats.get('requests', 0)
     if basis not in ('inclusive_input', 'exclusive_input'):
@@ -189,10 +240,14 @@ def estimate_history_reference(model, stats, *, at=None, basis='inclusive_input'
             'pricing_reason': 'long_context_distribution_unknown' if uncertain else 'known_tier'}
 
 
-def record_estimate(stats,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,usage_fields=None):
+def record_estimate(stats,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens,usage_fields=None,image_tokens=None):
     tracker=stats.setdefault('_copilot_cost',{'priced_requests':0,'subtotal_usd':0.0,'tiers':{}})
     if usage_fields is not None and not {'input_tokens','output_tokens'}.issubset(usage_fields):return
-    quote=estimate_request(model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens)
+    if image_tokens is not None:
+        quote=estimate_image_request(model,input_tokens,output_tokens,*image_tokens,
+                                     cached=cache_creation_tokens+cache_read_tokens)
+    else:
+        quote=estimate_request(model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens)
     if quote is None:return
     tracker['priced_requests']+=1
     tracker['subtotal_usd']+=quote['estimated_cost_usd']
@@ -364,6 +419,7 @@ def parse_pricing_html(html, checked_on):
     if '1 AI credit = $0.01 USD' not in text or page.table is not None:
         raise ValueError('Incomplete pricing page or unknown credit conversion')
     models, tiers, promotions, thresholds, providers = {}, {}, {}, {}, set()
+    image_models = {}
     allowed = {'Model', 'Release status', 'Category', 'Tier', 'Threshold (input tokens)',
                'Input', 'Cached input', 'Cache write', 'Output'}
     for table in page.tables:
@@ -373,8 +429,16 @@ def parse_pricing_html(html, checked_on):
         headers = [cell['text'] for cell in rows[0]]
         if 'Model' not in headers:
             continue
-        # 图像生成模型按图像 token 计价，网关不服务它；只按这组确切的列跳过。
+        # 图像生成模型单独一张表、单独一组单价；只认这组确切的列。
         if headers == IMAGE_TABLE_HEADERS:
+            for cells in rows[1:]:
+                if len(cells) != len(headers) or any(cell['refs'] for cell in cells):
+                    raise ValueError('Unsupported image price row')
+                name = _model_id(cells[0]['text'])
+                if name in image_models:
+                    raise ValueError('Duplicate model')
+                image_models[name] = {h.lower().replace(' ', '_'): _price(cell['text'])
+                                      for h, cell in zip(headers[2:], cells[2:])}
             continue
         if (set(headers) - allowed or len(set(headers)) != len(headers)
                 or not {'Model', 'Input', 'Cached input', 'Output'}.issubset(headers)
@@ -424,7 +488,7 @@ def parse_pricing_html(html, checked_on):
     aliases = {_normalize(name): name for name in models}
     if len(aliases) != len(models):
         raise ValueError('Ambiguous model aliases')
-    return {'models': models, 'long_context': tiers, 'promotion_end': promotions,
+    return {'models': models, 'image_models': image_models, 'long_context': tiers, 'promotion_end': promotions,
             'aliases': aliases, 'checked_on': checked_on,
             'source_sha256': hashlib.sha256(html.encode('utf-8')).hexdigest()}
 
