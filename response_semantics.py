@@ -111,6 +111,13 @@ def reported_usage(payload, api):
                 if type(value) is not int or not 0 <= value < 2**63:
                     return {}
                 result[target] = value
+    if api == 'images':
+        # 图像模型的文本/图像输入与图像输出单价各不相同；缺失就保持缺失。
+        for side in ('input', 'output'):
+            detail = usage.get(f'{side}_tokens_details')
+            value = detail.get('image_tokens') if isinstance(detail, dict) else None
+            if type(value) is int and 0 <= value <= result.get(f'{side}_tokens', 0):
+                result[f'image_{side}_tokens'] = value
     return result
 
 

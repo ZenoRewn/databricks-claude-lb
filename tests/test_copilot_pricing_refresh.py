@@ -446,12 +446,13 @@ def test_a_post_promotion_sentence_with_another_date_is_rejected():
         p.parse_pricing_html(broken, '2026-11-18')
 
 
-def test_the_image_model_table_is_recognized_and_left_unpriced():
-    # Same page, a second blocker: an image-model table with its own columns.
-    # The gateway serves no image generation, so the table is skipped — by its
-    # exact column set, not by «anything unfamiliar is fine».
+def test_the_image_model_table_is_parsed_separately():
+    # An image-model table with its own columns, recognized by its exact column
+    # set, not by «anything unfamiliar is fine». Its three tariffs do not fit the
+    # input/output table, so they live beside it.
     catalog = p.parse_pricing_html(NOV18, '2026-11-18')
     assert 'gpt-image-2.5-flare' not in catalog['models']
+    assert p.parse_pricing_html(DEC22, '2026-12-22')['image_models'] == p.IMAGE_MODELS
     renamed = NOV18.replace('>Image output<', '>Video output<')
     assert renamed != NOV18
     with pytest.raises(ValueError):

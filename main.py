@@ -1533,6 +1533,9 @@ MODEL_PRICING = {
     # ---------- Anthropic Claude ----------
     "fable-5-1":  {"input": 10.00, "output": 50.00, "cache_write": 12.50, "cache_read": 0.25},
     "fable-5":    {"input": 10.00, "output": 50.00, "cache_write": 12.50, "cache_read": 1.00},
+    # 5.6 与 5.5 同价（2026-12-28 核对官方价目页）；不收录会被子串 "opus-5" 按 $5/$25 计。
+    "opus-5-6":   {"input": 4.00, "output": 20.00, "cache_write": 5.00, "cache_read": 0.20},
+    "sonnet-5-6": {"input": 2.00, "output": 10.00, "cache_write": 2.50, "cache_read": 0.10},
     "opus-5-5":   {"input": 4.00, "output": 20.00, "cache_write": 5.00, "cache_read": 0.20},
     "opus-5":     {"input": 5.00, "output": 25.00, "cache_write": 6.25, "cache_read": 0.50},
     "opus-4-8":   {"input": 5.00, "output": 25.00, "cache_write": 6.25, "cache_read": 0.50},   # 2026 legacy tier
@@ -2383,8 +2386,15 @@ class WorkspaceEndpoint:
     anthropic_version: Optional[str] = None
     # Databricks 专用：'token' 用静态 PAT；'aad' 用 workload identity 换 Entra token。
     auth: str = 'token'
+    # Databricks 专用：本工作区经 Unity Gateway 服务的模型（`databricks-claude-*` 拼法）。
+    # 可用性按工作区不同（2026-12-28 eastus 没有 5.6，其余八个有），所以由运维逐端点声明。
+    unity_gateway_models: list = field(default_factory=list)
 
     def __post_init__(self):
+        if (not isinstance(self.unity_gateway_models, list)
+                or not all(isinstance(m, str) and m.startswith('databricks-claude-')
+                           for m in self.unity_gateway_models)):
+            raise ValueError('unity_gateway_models must be a list of databricks-claude-* model names')
         if not isinstance(self.models, list) or not all(isinstance(m, str) and m.strip() for m in self.models):
             raise ValueError('Databricks models must be a list of nonempty native model names')
         self.models = [m.strip().lower() for m in self.models]
@@ -2917,6 +2927,11 @@ def _account_assessed_usage(instance, endpoint, model, elapsed, api_type, outcom
                   generation_outcome=outcome,usage_fields=list(usage))
     if api_type != 'messages':
         kwargs['api_type'] = api_type
+    if api_type == 'images':
+        # 账本字段不变；文本/图像拆分只供 GHCP 实时估算使用。
+        kwargs['usage_fields'] = [k for k in usage if k in values]
+        if isinstance(instance, CopilotProxy):
+            kwargs['image_tokens'] = (usage.get('image_input_tokens'), usage.get('image_output_tokens'))
     _record_usage_best_effort(instance,endpoint,model,values['input_tokens'],values['output_tokens'],elapsed,**kwargs)
 
 
@@ -3445,8 +3460,25 @@ def endpoint_permits_model(endpoint, model) -> bool:
         return True
     if hasattr(endpoint, 'supports'):
         return endpoint.supports(model)
+    if model in (getattr(endpoint, 'unity_gateway_models', None) or ()):
+        return True
+    if getattr(endpoint, 'provider', None) == 'databricks' and model in UNITY_GATEWAY_ONLY_MODELS:
+        return False
     models = getattr(endpoint, 'models', []) or []
     return not models or model in models
+
+
+# `serving-endpoints` 对这些模型回 403「available only via Unity Gateway」（2026-12-28 九个
+# 工作区实测）。没声明 `unity_gateway_models` 的端点因此不是候选 —— 否则通配端点会把
+# 请求发给一条必然 403/404 的路径，而那种 4xx 不触发跨 provider 转移。
+UNITY_GATEWAY_ONLY_MODELS = frozenset({'databricks-claude-opus-5-6', 'databricks-claude-sonnet-5-6'})
+
+
+def _unity_gateway_model(endpoint, model) -> Optional[str]:
+    """该端点经 Unity Gateway 服务此模型时返回上游模型名（`system.ai.claude-*`），否则 None。"""
+    if model in (getattr(endpoint, 'unity_gateway_models', None) or ()):
+        return 'system.ai.' + model.removeprefix('databricks-')
+    return None
 
 
 class LoadBalancer:
@@ -4171,7 +4203,7 @@ class ClaudeProxy:
                     logger.info(f"Added missing budget_tokens: {budget}")
         
 
-    async def _upstream_target(self, endpoint) -> tuple:
+    async def _upstream_target(self, endpoint, model=None) -> tuple:
         """这次尝试要打的 URL 与请求头。
 
         三个 Anthropic Messages provider 的差异都收在这一个钩子里：
@@ -4186,7 +4218,17 @@ class ClaudeProxy:
             # DefaultAzureCredential 缓存与续期。get_token 同步，放线程里。
             token = await asyncio.to_thread(_azure_credential().get_token, DATABRICKS_ENTRA_SCOPE)
             headers["Authorization"] = f"Bearer {token.token}"
+        if _unity_gateway_model(endpoint, model):
+            root = endpoint.api_base.rstrip('/').removesuffix('/serving-endpoints')
+            return f"{root}/ai-gateway/anthropic/v1/messages", headers
         return f"{endpoint.api_base}/anthropic/v1/messages", headers
+
+    @staticmethod
+    def _upstream_body(endpoint, body: dict) -> dict:
+        """发给这个端点的 body。只有 Unity Gateway 需要另一种模型名；`body` 本身不改，
+        因为重试可能换到另一个端点，且用量与计价按 `databricks-claude-*` 记。"""
+        native = _unity_gateway_model(endpoint, body.get('model'))
+        return {**body, 'model': native} if native else body
 
     async def proxy_request(self, body: dict, stream: bool = False, request_id: Optional[str] = None):
         """代理请求到 Databricks 原生 Anthropic 端点。P1.4: request_id 沿路传到
@@ -4219,7 +4261,15 @@ class ClaudeProxy:
             observe_route_budget(getattr(self, 'provider', 'databricks'), 'messages', model, body, endpoint.name)
             attempt_lease = await self.load_balancer.on_request_start(endpoint)
 
-            url, headers = await self._upstream_target(endpoint)
+            try:
+                url, headers = await self._upstream_target(endpoint, model)
+            except BaseException as e:
+                # 取凭据失败时请求没有发出，但准入租约已经拿了；不归还会让
+                # active_requests 永久虚高，发布排空等不到 0。
+                await _finish_cleanup(self.load_balancer.on_request_end(
+                    endpoint, success=False, lease=attempt_lease,
+                    cancelled=isinstance(e, asyncio.CancelledError)))
+                raise
 
             logger.info(f"[{body.get('model')}] -> {endpoint.name} (attempt {attempt + 1})")
 
@@ -4311,7 +4361,7 @@ class ClaudeProxy:
         """非流式请求 - 直接透传"""
         # getattr 与同一函数里的 observe_route_budget 一致：真正的 __init__ 一定设了
         # provider，但测试里有用 object.__new__ 手搭的 proxy，硬取会变成 AttributeError。
-        response = await inference_call(self.client.post(url, json=body, headers=headers),
+        response = await inference_call(self.client.post(url, json=self._upstream_body(endpoint, body), headers=headers),
                                         getattr(self, 'provider', 'databricks'), 'messages',
                                         model=model, endpoint=endpoint.name)
         response.raise_for_status()
@@ -4367,7 +4417,7 @@ class ClaudeProxy:
                 pump_task = None
 
                 try:
-                    req = proxy_self.client.build_request("POST", current_url, json=body, headers=current_headers)
+                    req = proxy_self.client.build_request("POST", current_url, json=proxy_self._upstream_body(current_endpoint, body), headers=current_headers)
                     async with aclosing(_await_with_heartbeat(
                         inference_call(proxy_self.client.send(req, stream=True),
                                        getattr(proxy_self, 'provider', 'databricks'),
@@ -4409,7 +4459,7 @@ class ClaudeProxy:
                             new_endpoint = proxy_self.load_balancer.select_endpoint(model=model, tried=tried)
                             if new_endpoint:
                                 current_endpoint = new_endpoint
-                                current_url, current_headers = await self._upstream_target(current_endpoint)
+                                current_url, current_headers = await self._upstream_target(current_endpoint, model)
                                 rejection = await start_current_request(current_endpoint)
                                 if rejection is not None:
                                     yield rejection
@@ -4477,7 +4527,7 @@ class ClaudeProxy:
                         new_endpoint = proxy_self.load_balancer.select_endpoint(model=model, tried=tried)
                         if new_endpoint:
                             current_endpoint = new_endpoint
-                            current_url, current_headers = await self._upstream_target(current_endpoint)
+                            current_url, current_headers = await self._upstream_target(current_endpoint, model)
                             rejection = await start_current_request(current_endpoint)
                             if rejection is not None:
                                 yield rejection
@@ -5273,7 +5323,7 @@ class CopilotMessagesProxy(ClaudeProxy):
         self.client = owner.client
         self.owner = owner
 
-    async def _upstream_target(self, endpoint) -> tuple:
+    async def _upstream_target(self, endpoint, model=None) -> tuple:
         session = await self.owner.get_session_token(endpoint)
         base = (getattr(endpoint, 'session_base_url', None) or COPILOT_DEFAULT_BASE_URL).rstrip('/')
         headers = {
@@ -6317,7 +6367,8 @@ class CopilotProxy:
 
     def _record_usage(self, endpoint: CopilotEndpoint, model: str, input_tokens: int, output_tokens: int, elapsed: float,
                       cache_creation_tokens: int = 0, cache_read_tokens: int = 0,
-                      api_type: str = "chat", *, generation_outcome="completed", usage_fields=None):
+                      api_type: str = "chat", *, generation_outcome="completed", usage_fields=None,
+                      image_tokens=None):
         # Prometheus histogram（提供 p50/p95/p99 分位数观测）
         if generation_outcome == "completed":
             LATENCY_HISTOGRAM.observe("copilot", api_type, elapsed, tenant=_CURRENT_TENANT.get())
@@ -6342,7 +6393,7 @@ class CopilotProxy:
         self.global_stats.successful_requests += int(generation_outcome == "completed")
         self.global_stats.total_requests += 1
         record_copilot_estimate(endpoint.model_stats[model],model,input_tokens,output_tokens,
-                                cache_creation_tokens,cache_read_tokens,usage_fields)
+                                cache_creation_tokens,cache_read_tokens,usage_fields,image_tokens)
         if usage_store and (usage_fields is None or usage_fields):
             usage_store.record(model, input_tokens, output_tokens,
                                cache_creation_tokens, cache_read_tokens,
@@ -8321,6 +8372,7 @@ def load_config(config_path: str = "config.yaml") -> tuple:
             weight=ep.get("weight", 1),
             models=ep.get("models", []),
             auth=auth,
+            unity_gateway_models=ep.get("unity_gateway_models", []),
         ))
         logger.info(f"Loaded Databricks endpoint: {ep['name']}")
 
@@ -9126,8 +9178,11 @@ def _messages_auth_headers(endpoint) -> dict:
 
 # Codes that mean «this provider has nothing that could serve the request»,
 # as opposed to «the upstream answered». Only the former justifies handing the
-# request to another provider.
-_PROVIDER_WIDE_UNAVAILABLE = frozenset({'lb_unavailable', 'unsupported_model', 'no_candidate'})
+# request to another provider. `endpoint_unavailable` is what
+# `LoadBalancer.unavailable()` actually raises when every circuit is open; it was
+# missing until 2026-12-28, so an open GHCP circuit never reached ADB.
+_PROVIDER_WIDE_UNAVAILABLE = frozenset({'lb_unavailable', 'endpoint_unavailable',
+                                        'unsupported_model', 'no_candidate'})
 
 
 def _messages_failover_allowed(exc: HTTPException) -> bool:
@@ -9389,6 +9444,9 @@ def _collect_model_catalog(azure=None, copilot=None, databricks=None) -> dict:
 
     if databricks:
         catalog.update(DATABRICKS_CLAUDE_MODELS)
+        for ep in getattr(getattr(databricks, "load_balancer", None), "endpoints", []):
+            for model in getattr(ep, "unity_gateway_models", None) or []:
+                catalog[model] = (MESSAGES_ENTRY_POINT,)
 
     return catalog
 
@@ -11336,10 +11394,10 @@ def _messages_path_views(model: str) -> list:
             serving, reason = 0, 'provider_not_configured'
         else:
             # 问 supports() 的那一个收口，不在这里复述它的条件（会漂移）。
-            # Databricks/Foundry 的 WorkspaceEndpoint 没有 supports()，用 models 门控。
-            serving = sum(1 for ep in endpoints if (
-                ep.supports(forwarded) if hasattr(ep, 'supports')
-                else (not ep.models or forwarded.lower() in ep.models)))
+            # Databricks/Foundry 的 WorkspaceEndpoint 没有 supports()，由同一个
+            # endpoint_permits_model 按 models / unity_gateway_models 门控。
+            serving = sum(1 for ep in endpoints if endpoint_permits_model(
+                ep, forwarded if hasattr(ep, 'supports') or not forwarded else forwarded.lower()))
             reason = None if serving else 'no_endpoint_permits_model'
         views.append({
             'provider': provider,
